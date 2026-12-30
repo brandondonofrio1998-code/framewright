@@ -3,6 +3,7 @@ import { newLevel } from '../model/defaults';
 import { restackLevels } from '../model/levels';
 import { LengthFormatSchema, type Id, type Level, type PlanDocument, type ProjectSettings } from '../model/schema';
 import { SHEET_SCALES } from '../sheets/layout';
+import { fitStairsToLevels } from '../stairs/straight';
 import { CommandError, defineCommand } from './history';
 
 const MAX_LENGTH = 100_000;
@@ -26,6 +27,17 @@ function checkLength(value: number, what: string, { allowZero = false, allowNega
     throw new CommandError(`${what} must be ${allowZero ? 'zero or more' : 'greater than zero'}.`);
   }
   return value;
+}
+
+/** Restacks the levels and refits every stair to them, or refuses the edit when a stair cannot follow. */
+function restack(doc: Draft<PlanDocument>): void {
+  restackLevels(doc.levels, doc.levelOrder);
+  const failures = fitStairsToLevels(doc as PlanDocument);
+  const first = failures[0];
+  if (first) {
+    const name = first.stair.name ? `“${first.stair.name}”` : 'A stair';
+    throw new CommandError(`${name} could not follow this change: ${first.error} Move or delete the stair first.`);
+  }
 }
 
 function uniqueLevelName(doc: Draft<PlanDocument>, base: string): string {
@@ -80,7 +92,7 @@ export const createLevel = defineCommand<{ position: 'above' | 'below'; referenc
       doc.levelOrder.splice(index, 0, level.id);
     }
     doc.levels[level.id] = level;
-    restackLevels(doc.levels, doc.levelOrder);
+    restack(doc);
     return level.id;
   },
 });
@@ -102,7 +114,7 @@ export const updateLevel = defineCommand<{ id: Id; changes: LevelChanges }>({
       if (doc.levelOrder[0] !== id) throw new CommandError('Only the bottom level has its own elevation; upper levels stack on the one below.');
       level.elevation = checkLength(changes.elevation, 'Elevation', { allowNegative: true });
     }
-    restackLevels(doc.levels, doc.levelOrder);
+    restack(doc);
   },
 });
 
@@ -116,7 +128,7 @@ export const deleteLevel = defineCommand<{ id: Id }>({
     }
     delete doc.levels[id];
     doc.levelOrder.splice(doc.levelOrder.indexOf(id), 1);
-    restackLevels(doc.levels, doc.levelOrder);
+    restack(doc);
   },
 });
 

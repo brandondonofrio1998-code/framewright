@@ -296,3 +296,86 @@ export function layoutTurn(totalRise: number, ceilingHeight: number, run1: numbe
     },
   };
 }
+
+/** Tolerance for a stair's risers to add up to the height between its floors, inches. */
+export const STAIR_RISE_EPS = 1e-3;
+
+/** Height the stair's risers climb in total. */
+export function stairRise(stair: Pick<Stair, 'risers' | 'riser' | 'landing'>): number {
+  return (stair.risers + (stair.landing?.risers ?? 0)) * stair.riser;
+}
+
+/**
+ * The stair laid out again for a new floor-to-floor rise, keeping its plan position, runs, turn and
+ * width. Fails with the reason when those runs cannot meet the code for the new rise.
+ */
+export function relayoutStair(stair: Stair, totalRise: number, ceilingHeight: number): { ok: true; stair: Stair } | { ok: false; error: string } {
+  if (!stair.landing) {
+    const built = layoutFlight(totalRise, ceilingHeight, stair.run);
+    if (!built.ok) return built;
+    return { ok: true, stair: { ...stair, risers: built.layout.risers, riser: Math.min(built.layout.riser, IRC_MAX_RISER), tread: Math.max(built.layout.tread, IRC_MIN_TREAD) } };
+  }
+  const built = layoutTurn(totalRise, ceilingHeight, stair.run, stair.landing.run, stair.landing.dir);
+  if (!built.ok) return built;
+  return {
+    ok: true,
+    stair: {
+      ...stair,
+      risers: built.layout.first.risers,
+      riser: Math.min(built.layout.riser, IRC_MAX_RISER),
+      tread: Math.max(built.layout.first.tread, IRC_MIN_TREAD),
+      landing: { ...stair.landing, risers: built.layout.second.risers, tread: Math.max(built.layout.second.tread, IRC_MIN_TREAD) },
+    },
+  };
+}
+
+/** The level a stair from `levelId` must arrive at: the next one up. */
+export function levelAbove(doc: Pick<PlanDocument, 'levelOrder'>, levelId: string): string | undefined {
+  const index = doc.levelOrder.indexOf(levelId);
+  return index < 0 ? undefined : doc.levelOrder[index + 1];
+}
+
+/** Why the stair no longer connects its floor to the one above, or null when it does. */
+export function stairConnectionProblem(doc: Pick<PlanDocument, 'levels' | 'levelOrder'>, stair: Stair): string | null {
+  const above = levelAbove(doc, stair.levelId);
+  if (!above || stair.toLevelId !== above) return 'does not arrive at the level above';
+  const lower = Object.hasOwn(doc.levels, stair.levelId) ? doc.levels[stair.levelId] : undefined;
+  const upper = Object.hasOwn(doc.levels, above) ? doc.levels[above] : undefined;
+  if (!lower || !upper) return 'does not arrive at the level above';
+  if (Math.abs(stairRise(stair) - (upper.elevation - lower.elevation)) > STAIR_RISE_EPS) return 'does not reach the floor above';
+  return null;
+}
+
+/**
+ * Fits every stair to the current level stack: each one arrives at the level directly above its own
+ * (a level inserted between moves its top to the new level) with risers that add up to the new rise.
+ * Mutates `doc` (works on Immer drafts). Returns the stairs that could not be fitted, with reasons.
+ */
+export function fitStairsToLevels(doc: PlanDocument): { stair: Stair; error: string }[] {
+  const failures: { stair: Stair; error: string }[] = [];
+  for (const el of Object.values(doc.elements)) {
+    if (el.kind !== 'stair' || stairConnectionProblem(doc, el) === null) continue;
+    const above = levelAbove(doc, el.levelId);
+    const lower = Object.hasOwn(doc.levels, el.levelId) ? doc.levels[el.levelId] : undefined;
+    const upper = above && Object.hasOwn(doc.levels, above) ? doc.levels[above] : undefined;
+    if (!above || !lower || !upper) {
+      failures.push({ stair: el, error: 'There is no level above it.' });
+      continue;
+    }
+    const fitted = relayoutStair({ ...el, toLevelId: above }, upper.elevation - lower.elevation, lower.ceilingHeight);
+    if (!fitted.ok) {
+      failures.push({ stair: el, error: fitted.error });
+      continue;
+    }
+    const next = fitted.stair;
+    el.toLevelId = next.toLevelId;
+    el.risers = next.risers;
+    el.riser = next.riser;
+    el.tread = next.tread;
+    if (el.landing && next.landing) {
+      el.landing.risers = next.landing.risers;
+      el.landing.tread = next.landing.tread;
+    }
+  }
+  return failures;
+}

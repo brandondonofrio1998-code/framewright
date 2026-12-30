@@ -1,4 +1,5 @@
 import { produce } from 'immer';
+import { fitStairsToLevels, stairConnectionProblem } from '../stairs/straight';
 import { lookLength, MIN_LOOK } from '../view/walk';
 import { ELEVATION_EPS, restackLevels, stackedElevation } from './levels';
 import { MAX_SPAN, MAX_TOTAL_WALL_LENGTH, own, UNIT_EPS } from './limits';
@@ -120,8 +121,8 @@ export function checkInvariants(doc: PlanDocument): string[] {
     if (el.kind === 'foundation' && !own(doc.materials, el.materialId)) problems.push(`foundation ${el.id} references a missing material`);
     if (el.kind === 'stair') {
       if (!isUnit(el.dir) || (el.landing && !isUnit(el.landing.dir))) problems.push(`stair ${el.id} has no direction`);
-      const target = own(doc.levels, el.toLevelId);
-      if (!target || target.id === el.levelId) problems.push(`stair ${el.id} does not arrive at a level above`);
+      const problem = stairConnectionProblem(doc, el);
+      if (problem) problems.push(`stair ${el.id} ${problem}`);
     }
     if (el.kind === 'deck' && !isUnit(el.dir)) problems.push(`deck ${el.id} has no direction`);
     if (el.kind === 'roofPlane' && span(el.polygon) > MAX_SPAN) problems.push(`roof ${el.id} is too large`);
@@ -353,6 +354,14 @@ export function repairInvariants(input: PlanDocument): RepairResult {
         }
       }
     }
+    // Stairs saved before levels changed (or by an older version) are fitted to the stack, or removed.
+    const stairsBefore = new Map(Object.values(d.elements).flatMap((el) => (el.kind === 'stair' ? [[el.id, JSON.stringify(el)] as const] : [])));
+    for (const { stair, error } of fitStairsToLevels(d as PlanDocument)) {
+      delete d.elements[stair.id];
+      stairsBefore.delete(stair.id);
+      repairs.push(`Removed stair ${stair.id}: ${error}`);
+    }
+    for (const [id, before] of stairsBefore) if (JSON.stringify(own(d.elements, id)) !== before) repairs.push(`Refitted stair ${id} to the floor above`);
   });
   return { doc, repairs };
 }
