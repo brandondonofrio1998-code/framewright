@@ -303,6 +303,24 @@ export const RoofPlaneSchema = z.object({
   eaveZ: Coord,
   /** Walls this roof was built from. */
   generatedFrom: z.array(IdSchema).max(64),
+  /**
+   * How the roof was built, so a wall or level edit can build it again the same way. The same on
+   * every plane of a level's roof. Absent on a roof saved before recipes were stored.
+   */
+  recipe: z
+    .object({
+      kind: z.enum(['gable', 'hip']),
+      pitch: z.number().positive().max(24),
+      overhang: z.number().nonnegative().max(48),
+      /** Per-side hip pitches. */
+      pitches: z
+        .object({ x0: z.number().positive().max(24), x1: z.number().positive().max(24), y0: z.number().positive().max(24), y1: z.number().positive().max(24) })
+        .partial()
+        .optional(),
+    })
+    .optional(),
+  /** The walls changed and this roof could not be built again. It is kept, out of date, until it can. */
+  stale: z.literal(true).optional(),
 });
 export type RoofPlane = z.infer<typeof RoofPlaneSchema>;
 

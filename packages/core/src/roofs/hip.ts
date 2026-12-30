@@ -5,6 +5,16 @@ import { outlineError, rectangularOutline, type RectOutline } from './outline';
 import { hipOverOutlines, levelHasRoofChoices } from './shape';
 
 /** Pitch of each side, rise per 12. `x0` is the wall at the smaller X, `y0` the wall at the smaller Y. */
+/** The per-side pitches that are set, without undefined entries. */
+export function definedPitches(pitches: { [K in keyof HipPitches]?: number | undefined } | undefined): HipPitches {
+  const out: HipPitches = {};
+  for (const side of ['x0', 'x1', 'y0', 'y1'] as const) {
+    const value = pitches?.[side];
+    if (value !== undefined) out[side] = value;
+  }
+  return out;
+}
+
 export interface HipPitches {
   x0?: number;
   x1?: number;

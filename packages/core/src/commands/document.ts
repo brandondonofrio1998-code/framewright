@@ -4,7 +4,9 @@ import { restackLevels } from '../model/levels';
 import { LengthFormatSchema, type Id, type Level, type PlanDocument, type ProjectSettings } from '../model/schema';
 import { SHEET_SCALES } from '../sheets/layout';
 import { fitStairsToLevels } from '../stairs/straight';
-import { CommandError, defineCommand } from './history';
+import { roofRecipes } from '../roofs/follow';
+import { applyRoofRecipes } from './roofs';
+import { CommandError, defineCommand, type CommandContext } from './history';
 
 const MAX_LENGTH = 100_000;
 
@@ -29,9 +31,13 @@ function checkLength(value: number, what: string, { allowZero = false, allowNega
   return value;
 }
 
-/** Restacks the levels and refits every stair to them, or refuses the edit when a stair cannot follow. */
-function restack(doc: Draft<PlanDocument>): void {
+/**
+ * Restacks the levels, refits every stair to them (or refuses the edit when a stair cannot follow),
+ * and rebuilds roofs, whose eaves sit on the walls' new heights. `roofs` is captured before the edit.
+ */
+function restack(doc: Draft<PlanDocument>, roofs: ReturnType<typeof roofRecipes>, ctx: CommandContext): void {
   restackLevels(doc.levels, doc.levelOrder);
+  applyRoofRecipes(doc, roofs.filter((recipe) => Object.hasOwn(doc.levels, recipe.levelId)), ctx);
   const failures = fitStairsToLevels(doc as PlanDocument);
   const first = failures[0];
   if (first) {
@@ -80,6 +86,7 @@ export const createLevel = defineCommand<{ position: 'above' | 'below'; referenc
   label: () => 'Add Level',
   run: (doc, { position, referenceId, name }, ctx) => {
     const reference = requireLevel(doc, referenceId);
+    const roofs = roofRecipes(doc);
     const index = doc.levelOrder.indexOf(referenceId);
     const level = newLevel(ctx.newId, '', 0);
     level.name = name === undefined ? uniqueLevelName(doc, position === 'above' ? `Level ${doc.levelOrder.length + 1}` : 'Lower Level') : checkName(name);
@@ -92,7 +99,7 @@ export const createLevel = defineCommand<{ position: 'above' | 'below'; referenc
       doc.levelOrder.splice(index, 0, level.id);
     }
     doc.levels[level.id] = level;
-    restack(doc);
+    restack(doc, roofs, ctx);
     return level.id;
   },
 });
@@ -102,8 +109,9 @@ export type LevelChanges = Partial<Pick<Level, 'name' | 'elevation' | 'ceilingHe
 export const updateLevel = defineCommand<{ id: Id; changes: LevelChanges }>({
   label: () => 'Edit Level',
   mergeKey: ({ id, changes }) => `level.update:${id}:${Object.keys(changes).sort().join(',')}`,
-  run: (doc, { id, changes }) => {
+  run: (doc, { id, changes }, ctx) => {
     const level = requireLevel(doc, id);
+    const roofs = roofRecipes(doc);
     if (changes.name !== undefined) level.name = checkName(changes.name);
     if (changes.ceilingHeight !== undefined) level.ceilingHeight = checkLength(changes.ceilingHeight, 'Ceiling height');
     if (changes.floorDepth !== undefined) level.floorDepth = checkLength(changes.floorDepth, 'Floor depth', { allowZero: true });
@@ -114,21 +122,22 @@ export const updateLevel = defineCommand<{ id: Id; changes: LevelChanges }>({
       if (doc.levelOrder[0] !== id) throw new CommandError('Only the bottom level has its own elevation; upper levels stack on the one below.');
       level.elevation = checkLength(changes.elevation, 'Elevation', { allowNegative: true });
     }
-    restack(doc);
+    restack(doc, roofs, ctx);
   },
 });
 
 export const deleteLevel = defineCommand<{ id: Id }>({
   label: () => 'Delete Level',
-  run: (doc, { id }) => {
+  run: (doc, { id }, ctx) => {
     requireLevel(doc, id);
+    const roofs = roofRecipes(doc);
     if (doc.levelOrder.length === 1) throw new CommandError('A plan needs at least one level.');
     for (const el of Object.values(doc.elements)) {
       if (el.levelId === id || (el.kind === 'stair' && el.toLevelId === id)) delete doc.elements[el.id];
     }
     delete doc.levels[id];
     doc.levelOrder.splice(doc.levelOrder.indexOf(id), 1);
-    restack(doc);
+    restack(doc, roofs, ctx);
   },
 });
 

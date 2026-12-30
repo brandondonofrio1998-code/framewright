@@ -2,6 +2,8 @@ import { MaterialSchema, WallTypeSchema, type Id, type MaterialDef, type WallLay
 import { getWall } from '../walls/graph';
 import { reconcileRooms, snapshotRoomPolygons } from '../rooms/rooms';
 import { applyFoundationRecipes, foundationRecipes } from './foundations';
+import { roofRecipes } from '../roofs/follow';
+import { applyRoofRecipes } from './roofs';
 import { CommandError, defineCommand } from './history';
 
 export const MATERIAL_PRESETS: Omit<MaterialDef, 'id'>[] = [
@@ -51,6 +53,7 @@ const setAssembly = defineCommand<{ wallId: Id; layers: WallLayer[] }>({
     if (!parsed.success || layers.some((layer) => layer.thickness > 24)) throw new CommandError('Each layer must be greater than zero and at most 24 inches thick.');
     const rooms = snapshotRoomPolygons(doc);
     const foundations = foundationRecipes(doc);
+    const roofs = roofRecipes(doc);
     const shared = Object.values(doc.elements).some((el) => el.kind === 'wall' && el.id !== wallId && el.typeId === wall.typeId);
     // Never mutate the built-in drawing type, even when only one wall uses it.
     const id = shared || !original.name.endsWith(' (custom)') ? ctx.newId() : original.id;
@@ -58,6 +61,8 @@ const setAssembly = defineCommand<{ wallId: Id; layers: WallLayer[] }>({
     wall.typeId = id;
     reconcileRooms(doc, rooms, ctx);
     applyFoundationRecipes(doc, foundations, ctx);
+    // The roof's edge follows the walls' outside faces, which move when the assembly gets thicker.
+    applyRoofRecipes(doc, roofs, ctx);
   },
 });
 

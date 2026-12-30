@@ -114,7 +114,7 @@ export function materialsList(doc: PlanDocument): TakeoffLine[] {
     for (const roof of roofsOnLevel(doc, levelId)) {
       const sheathing = Object.values(doc.materials).find((material) => material.category === 'sheathing')?.name ?? 'Roof sheathing';
       const sloped = Math.abs(polygonArea(roof.polygon)) * Math.hypot(1, roof.pitch / 12);
-      add('Roof', sheathing, sloped / 144, 'sq ft');
+      add(roof.stale ? 'Roof (out of date: rebuild the roof)' : 'Roof', sheathing, sloped / 144, 'sq ft');
     }
 
     let concrete = 0;
