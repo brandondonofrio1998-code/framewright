@@ -13,6 +13,13 @@ export interface ScheduleRow {
   count: number;
   /** Size in the plan's length format, such as 3'-0" x 6'-8". */
   size: string;
+  /** Sill in the plan's length format, on a window. */
+  sillSize?: string;
+}
+
+/** The row as printed: mark, size, sill (windows), style, count. The sill tells apart windows that differ only by it. */
+export function scheduleRowText(row: ScheduleRow): string {
+  return [row.mark, row.size, ...(row.sillSize ? [`sill ${row.sillSize}`] : []), row.style, String(row.count)].join('  ');
 }
 
 function styleName(style: string): string {
@@ -41,7 +48,8 @@ export function openingSchedule(doc: PlanDocument, levelId: Id): ScheduleRow[] {
   const format = doc.settings.lengthFormat;
   const rows = [...groups.values()].sort((a, b) => {
     if (a.opening.kind !== b.opening.kind) return a.opening.kind === 'door' ? -1 : 1;
-    return a.opening.width - b.opening.width || a.opening.height - b.opening.height || a.opening.style.localeCompare(b.opening.style);
+    const sill = (o: Opening) => (o.kind === 'window' ? o.sill : 0);
+    return a.opening.width - b.opening.width || a.opening.height - b.opening.height || a.opening.style.localeCompare(b.opening.style) || sill(a.opening) - sill(b.opening);
   });
   let doors = 0;
   let windows = 0;
@@ -54,7 +62,7 @@ export function openingSchedule(doc: PlanDocument, levelId: Id): ScheduleRow[] {
       style: styleName(opening.style),
       width: opening.width,
       height: opening.height,
-      ...(opening.kind === 'window' ? { sill: opening.sill } : {}),
+      ...(opening.kind === 'window' ? { sill: opening.sill, sillSize: formatLength(opening.sill, format) } : {}),
       count,
       size,
     };

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SHEET_SCALES, boundsOf, buildElevation, buildPlanDisplayList, buildPlanMeshes, buildSection, fitDrawing, layoutElevationSheet, layoutSheet, pocheFill, type DisplayItem, type SheetLayout, type Vec2 } from '@framewright/core';
+import { SCHEDULE_FIRST_ROW, SCHEDULE_ROW_PITCH, SHEET_SCALES, boundsOf, scheduleRowText, buildElevation, buildPlanDisplayList, buildPlanMeshes, buildSection, fitDrawing, layoutElevationSheet, layoutSheet, pocheFill, type DisplayItem, type SheetLayout, type Vec2 } from '@framewright/core';
 import { useAppearance } from '../app/appearance';
 import { dispatch, useDocument } from '../document/store';
 import { drawDisplayList } from '../plan/render';
@@ -82,11 +82,9 @@ export function SheetView() {
       ctx.textAlign = 'left';
       ctx.font = `${Math.max(9, 0.14 * fit)}px system-ui, sans-serif`;
       ctx.fillText('Openings', top.x + 8, top.y + 0.28 * fit);
-      layout.scheduleRows.forEach((row, index) => {
-        const y = top.y + (0.62 + index * 0.32) * fit;
-        if (y > top.y + box.h * fit - 0.2 * fit) return;
-        ctx.fillText(`${row.mark}  ${row.size}  ${row.style}  ${row.count}`, top.x + 8, y);
-      });
+      // The same rows and continuation note as the PDF: the layout already decided what fits.
+      const lines = [...layout.scheduleRows.map(scheduleRowText), ...(layout.scheduleNote ? [layout.scheduleNote] : [])];
+      lines.forEach((text, index) => ctx.fillText(text, top.x + 8, top.y + (SCHEDULE_FIRST_ROW + index * SCHEDULE_ROW_PITCH) * fit));
     }
 
     const viewTop = paper({ x: layout.viewport.x, y: layout.viewport.y + layout.viewport.h });
@@ -184,7 +182,7 @@ export function SheetView() {
   useEffect(() => useAppearance.subscribe(() => redraw()), [redraw]);
 
   return (
-    <div className="sheet-view" ref={wrapRef} data-testid="sheet-view" data-scale={layout.scaleLabel} data-sheet={layout.sheetNumber} data-views={layout.panels.map((panel) => panel.label).join(' ')} data-schedule={layout.scheduleRows.map((row) => row.mark).join(' ')} data-elevation={layout.elevation ? 'Front' : ''} data-section={layout.section ? 'Section' : ''}>
+    <div className="sheet-view" ref={wrapRef} data-testid="sheet-view" data-scale={layout.scaleLabel} data-sheet={layout.sheetNumber} data-views={layout.panels.map((panel) => panel.label).join(' ')} data-schedule={layout.scheduleRows.map((row) => row.mark).join(' ')} data-sheet-count={planLayout.sheetCount} data-elevation={layout.elevation ? 'Front' : ''} data-section={layout.section ? 'Section' : ''}>
       <div className="elevation-bar">
         {planLayout.sheetCount > 1 && (
           <label className="section-cut">

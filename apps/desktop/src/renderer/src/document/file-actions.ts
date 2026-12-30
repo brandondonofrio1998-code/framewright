@@ -1,5 +1,6 @@
-import { loadDocument, materialsCsv, materialsList, parseDxf, planDxf, planGlb, serializeDocument, sheetPdf } from '@framewright/core';
+import { loadDocument, materialsCsv, materialsList, parseDxf, planDxf, planGlb, serializeDocument, sheetPdfWithReport } from '@framewright/core';
 import type { FileHandle, FileRef, IpcResult, OpenedFile } from '../../../shared/ipc';
+import { loadSheetFont } from '../sheets/font';
 import { TEXTURE_URLS } from '../view3d/textures';
 import { blankDocument, documentTitle, getAppVersion, history, markSaved, replaceDocument, useDocument } from './store';
 
@@ -94,60 +95,92 @@ export function saveAs(): Promise<boolean> {
   return enqueue(async () => (await saveAsNow()) === 'saved');
 }
 
+/** Runs an export and reports any failure, so a thrown error never leaves the user without an explanation. */
+async function exporting(message: string, task: () => Promise<void>): Promise<void> {
+  try {
+    await task();
+  } catch (error) {
+    console.error(`${message}:`, error);
+    await window.fw.app.showMessage({ type: 'error', message, detail: errorText(error) });
+  }
+}
+
 /** Writes the derived materials list. The plan file and its saved state stay as they are. */
-export async function exportMaterials(): Promise<void> {
-  const state = useDocument.getState();
-  const result = await window.fw.file.exportCsv(`${documentTitle(state)} materials`, materialsCsv(materialsList(state.doc)));
-  if (result === null) return;
-  if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The materials list could not be saved.', detail: result.error });
+export function exportMaterials(): Promise<void> {
+  return exporting('The materials list could not be saved.', async () => {
+    const state = useDocument.getState();
+    const result = await window.fw.file.exportCsv(`${documentTitle(state)} materials`, materialsCsv(materialsList(state.doc)));
+    if (result === null) return;
+    if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The materials list could not be saved.', detail: result.error });
+  });
 }
 
 /** Writes the architectural sheet. The plan file and its saved state stay as they are. */
-export async function exportSheet(): Promise<void> {
-  const state = useDocument.getState();
-  const result = await window.fw.file.exportPdf(`${documentTitle(state)} sheet`, await sheetPdf(state.doc, state.activeLevelId));
-  if (result === null) return;
-  if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The sheet could not be saved.', detail: result.error });
+export function exportSheet(): Promise<void> {
+  return exporting('The sheet could not be saved.', async () => {
+    const state = useDocument.getState();
+    const font = await loadSheetFont();
+    const sheet = await sheetPdfWithReport(state.doc, state.activeLevelId, font ? { font } : {});
+    const result = await window.fw.file.exportPdf(`${documentTitle(state)} sheet`, sheet.bytes);
+    if (result === null) return;
+    if (!result.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The sheet could not be saved.', detail: result.error });
+      return;
+    }
+    if (sheet.replaced.length > 0) {
+      await window.fw.app.showMessage({
+        type: 'warning',
+        message: 'Some characters could not be drawn on the sheet.',
+        detail: `The sheet's font has no letters for ${sheet.replaced.slice(0, 20).join(' ')}. They appear as “?”.`,
+      });
+    }
+  });
 }
 
 /** Writes the active level's plan. The plan file and its saved state stay as they are. */
-export async function exportDxf(): Promise<void> {
-  const state = useDocument.getState();
-  const result = await window.fw.file.exportDxf(`${documentTitle(state)} plan`, planDxf(state.doc, state.activeLevelId));
-  if (result === null) return;
-  if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The drawing could not be saved.', detail: result.error });
+export function exportDxf(): Promise<void> {
+  return exporting('The drawing could not be saved.', async () => {
+    const state = useDocument.getState();
+    const result = await window.fw.file.exportDxf(`${documentTitle(state)} plan`, planDxf(state.doc, state.activeLevelId));
+    if (result === null) return;
+    if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The drawing could not be saved.', detail: result.error });
+  });
 }
 
 /** Reads a DXF onto the active level as a reference drawing. The lines do not become walls. */
-export async function importDxf(): Promise<void> {
-  const opened = await window.fw.file.importDxf();
-  if (opened === null) return;
-  if (!opened.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: opened.error });
-    return;
-  }
-  const parsed = parseDxf(opened.value.text);
-  if (!parsed.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: parsed.error });
-    return;
-  }
-  const result = history.dispatch('cad.import', { levelId: useDocument.getState().activeLevelId, name: opened.value.name, prims: parsed.prims });
-  if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: result.error });
+export function importDxf(): Promise<void> {
+  return exporting('The DXF could not be imported.', async () => {
+    const opened = await window.fw.file.importDxf();
+    if (opened === null) return;
+    if (!opened.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: opened.error });
+      return;
+    }
+    const parsed = parseDxf(opened.value.text);
+    if (!parsed.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: parsed.error });
+      return;
+    }
+    const result = history.dispatch('cad.import', { levelId: useDocument.getState().activeLevelId, name: opened.value.name, prims: parsed.prims });
+    if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The DXF could not be imported.', detail: result.error });
+  });
 }
 
 /** Writes the 3D model. The plan file and its saved state stay as they are. */
-export async function exportGlb(): Promise<void> {
-  const state = useDocument.getState();
-  const images = new Map<string, Uint8Array>();
-  await Promise.all(
-    Object.entries(TEXTURE_URLS).map(async ([id, urls]) => {
-      const response = await fetch(urls.color);
-      if (response.ok) images.set(id, new Uint8Array(await response.arrayBuffer()));
-    }),
-  );
-  const result = await window.fw.file.exportGlb(`${documentTitle(state)} model`, planGlb(state.doc, images));
-  if (result === null) return;
-  if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The model could not be saved.', detail: result.error });
+export function exportGlb(): Promise<void> {
+  return exporting('The model could not be saved.', async () => {
+    const state = useDocument.getState();
+    const images = new Map<string, Uint8Array>();
+    await Promise.all(
+      Object.entries(TEXTURE_URLS).map(async ([id, urls]) => {
+        const response = await fetch(urls.color);
+        if (response.ok) images.set(id, new Uint8Array(await response.arrayBuffer()));
+      }),
+    );
+    const result = await window.fw.file.exportGlb(`${documentTitle(state)} model`, planGlb(state.doc, images));
+    if (result === null) return;
+    if (!result.ok) await window.fw.app.showMessage({ type: 'error', message: 'The model could not be saved.', detail: result.error });
+  });
 }
 
 export function save(): Promise<boolean> {
