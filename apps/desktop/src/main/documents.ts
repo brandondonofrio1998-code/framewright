@@ -1,4 +1,3 @@
-import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import {
@@ -15,7 +14,7 @@ import {
 } from '../shared/ipc';
 import { AutosaveStore, isValidDocId } from './autosave-store';
 import { FileHandles } from './file-handles';
-import { exists, MAX_PLAN_BYTES, PLAN_EXTENSION, withPlanExtension, writeFileAtomic } from './fs-utils';
+import { exists, FileTooLargeError, isTextWithin, MAX_PLAN_BYTES, PLAN_EXTENSION, readTextBounded, withPlanExtension, writeFileAtomic } from './fs-utils';
 import { RecentFiles } from './recent-files';
 
 const OPEN_FILTERS = [
@@ -155,20 +154,19 @@ export class DocumentServices {
 
   private async readPlan(path: string): Promise<IpcResult<OpenedFile>> {
     try {
-      const info = await stat(path);
-      if (!info.isFile()) return { ok: false, error: 'That is not a file.' };
-      if (info.size > MAX_PLAN_BYTES) return { ok: false, error: 'The file is too large to be a Framewright plan.' };
-      const text = await readFile(path, 'utf8');
+      const text = await readTextBounded(path);
       const ref = this.handles.register(path);
       await this.remember(ref.path);
       return { ok: true, value: { ...ref, text } };
     } catch (error) {
+      if (error instanceof FileTooLargeError) return { ok: false, error: 'The file is too large to be a Framewright plan.' };
       return { ok: false, error: `Could not read the file: ${errorMessage(error)}` };
     }
   }
 
   private async writePlan(path: string, text: unknown): Promise<IpcResult<FileRef>> {
-    if (typeof text !== 'string' || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'Invalid plan data.' };
+    if (typeof text !== 'string') return { ok: false, error: 'Invalid plan data.' };
+    if (!isTextWithin(text)) return { ok: false, error: 'The plan is too large to save.' };
     try {
       await writeFileAtomic(path, text, { backup: true });
       const ref = this.handles.register(path);
@@ -240,7 +238,7 @@ export class DocumentServices {
       return result.canceled || !result.filePath ? null : this.writePlan(withPlanExtension(result.filePath), text);
     });
     handle(IpcChannel.fileExportCsv, async (win, suggestedName: unknown, text: unknown) => {
-      if (typeof text !== 'string' || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'The materials list is too large.' } satisfies IpcResult<never>;
+      if (!isTextWithin(text)) return { ok: false, error: 'The materials list is too large.' } satisfies IpcResult<never>;
       const result = await dialog.showSaveDialog(win, {
         defaultPath: join(app.getPath('documents'), `${sanitizeFileName(String(suggestedName))}.csv`),
         filters: CSV_FILTERS,
@@ -273,7 +271,7 @@ export class DocumentServices {
       }
     });
     handle(IpcChannel.fileExportDxf, async (win, suggestedName: unknown, text: unknown) => {
-      if (typeof text !== 'string' || text.length === 0 || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'The drawing could not be prepared.' } satisfies IpcResult<never>;
+      if (!isTextWithin(text) || text.length === 0) return { ok: false, error: 'The drawing could not be prepared.' } satisfies IpcResult<never>;
       const result = await dialog.showSaveDialog(win, {
         defaultPath: join(app.getPath('documents'), `${sanitizeFileName(String(suggestedName))}.dxf`),
         filters: DXF_FILTERS,
@@ -310,19 +308,18 @@ export class DocumentServices {
       const path = result.filePaths[0];
       if (result.canceled || !path) return null;
       try {
-        const info = await stat(path);
-        if (info.size > MAX_PLAN_BYTES) return { ok: false, error: 'The DXF is too large.' } satisfies IpcResult<never>;
-        const text = await readFile(path, 'utf8');
+        const text = await readTextBounded(path);
         const stem = basename(path, extname(path));
         return { ok: true, value: { name: stem, text } } satisfies IpcResult<{ name: string; text: string }>;
       } catch (error) {
+        if (error instanceof FileTooLargeError) return { ok: false, error: 'The DXF is too large.' } satisfies IpcResult<never>;
         return { ok: false, error: `Could not read the file: ${errorMessage(error)}` } satisfies IpcResult<never>;
       }
     });
     handle(IpcChannel.recentList, () => this.recentRefs());
 
     handle(IpcChannel.autosaveWrite, async (_win, payload: AutosavePayload) => {
-      if (!isValidDocId(payload?.docId) || typeof payload.text !== 'string' || payload.text.length > MAX_PLAN_BYTES) return;
+      if (!isValidDocId(payload?.docId) || !isTextWithin(payload.text)) return;
       await this.autosaves.write({
         docId: payload.docId,
         title: String(payload.title ?? 'Untitled').slice(0, 200),

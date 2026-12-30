@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AutosaveStore, isValidDocId } from '../src/main/autosave-store';
 import { FileHandles } from '../src/main/file-handles';
-import { displayNameFor, isOpenablePlanPath, planPathFromArgv, withPlanExtension, writeFileAtomic } from '../src/main/fs-utils';
+import { displayNameFor, FileTooLargeError, isOpenablePlanPath, isTextWithin, planPathFromArgv, readTextBounded, utf8Bytes, withPlanExtension, writeFileAtomic } from '../src/main/fs-utils';
 import { MAX_RECENT, RecentFiles } from '../src/main/recent-files';
 
 let dir: string;
@@ -100,5 +100,34 @@ describe('AutosaveStore', () => {
     await store.write({ docId: 'ok', title: 'ok', originalPath: null, text: '{}' });
     writeFileSync(join(dir, 'autosave', 'broken.json'), 'not json');
     expect((await store.list()).map((e) => e.docId)).toEqual(['ok']);
+  });
+});
+
+describe('FW-17: size limits count UTF-8 bytes on both write and read', () => {
+  it('measures multi-byte text by its encoded size', () => {
+    const text = '東'.repeat(100); // 100 UTF-16 units, 300 UTF-8 bytes
+    expect(text.length).toBe(100);
+    expect(utf8Bytes(text)).toBe(300);
+    expect(isTextWithin(text, 200)).toBe(false);
+    expect(isTextWithin(text, 300)).toBe(true);
+    expect(isTextWithin(42, 300)).toBe(false);
+  });
+
+  it('agrees with the writer: what fits on write can be read back, what does not is refused on read', async () => {
+    const file = join(dir, 'plan.fwplan');
+    const fits = 'é'.repeat(50); // 100 bytes
+    expect(isTextWithin(fits, 100)).toBe(true);
+    await writeFileAtomic(file, fits);
+    await expect(readTextBounded(file, 100)).resolves.toBe(fits);
+    await writeFileAtomic(file, fits + 'é');
+    await expect(readTextBounded(file, 100)).rejects.toBeInstanceOf(FileTooLargeError);
+  });
+
+  it('refuses an oversized recovery file instead of parsing it', async () => {
+    const store = new AutosaveStore(dir, 50);
+    await store.write({ docId: 'doc-1', title: 'T', originalPath: null, text: 'x'.repeat(200) });
+    await expect(store.read('doc-1')).resolves.toBeNull();
+    const roomy = new AutosaveStore(dir, 10_000);
+    await expect(roomy.read('doc-1')).resolves.toMatchObject({ docId: 'doc-1' });
   });
 });

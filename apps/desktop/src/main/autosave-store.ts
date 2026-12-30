@@ -1,7 +1,7 @@
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RecoveryEntry } from '../shared/ipc';
-import { writeFileAtomic } from './fs-utils';
+import { AUTOSAVE_OVERHEAD_BYTES, MAX_PLAN_BYTES, readTextBounded, writeFileAtomic } from './fs-utils';
 
 const DOC_ID = /^[A-Za-z0-9-]{1,64}$/;
 
@@ -15,7 +15,10 @@ export function isValidDocId(docId: unknown): docId is string {
 
 /** One autosave file per open document, in `<userData>/autosave`. Anything left at launch is recoverable. */
 export class AutosaveStore {
-  constructor(private readonly dir: string) {}
+  constructor(
+    private readonly dir: string,
+    private readonly limit = MAX_PLAN_BYTES + AUTOSAVE_OVERHEAD_BYTES,
+  ) {}
 
   private fileFor(docId: string): string {
     if (!isValidDocId(docId)) throw new Error('Invalid document id');
@@ -30,7 +33,7 @@ export class AutosaveStore {
 
   async read(docId: string): Promise<StoredAutosave | null> {
     try {
-      const parsed = JSON.parse(await readFile(this.fileFor(docId), 'utf8')) as Partial<StoredAutosave>;
+      const parsed = JSON.parse(await readTextBounded(this.fileFor(docId), this.limit)) as Partial<StoredAutosave>;
       if (typeof parsed.text !== 'string' || parsed.docId !== docId) return null;
       return {
         docId,
