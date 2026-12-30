@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,8 @@ import { MAX_RECENT, RecentFiles } from '../src/main/recent-files';
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'fw-main-'));
+  // Canonical, as the app stores paths: macOS links /var to /private/var, and Windows may give a short 8.3 name.
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'fw-main-')));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
