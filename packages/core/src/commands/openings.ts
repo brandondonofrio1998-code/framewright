@@ -1,5 +1,5 @@
 import { DOOR_STYLES, WINDOW_STYLES, type Door, type DoorStyle, type Id, type Opening, type PlanDocument, type WindowOpening, type WindowStyle } from '../model/schema';
-import { isOpening, openingFitError } from '../openings/openings';
+import { isOpening, openingFitError, openingHead, openingHeightError } from '../openings/openings';
 import { getWall } from '../walls/graph';
 import { CommandError, defineCommand } from './history';
 
@@ -25,6 +25,11 @@ function checkFit(doc: PlanDocument, wallId: Id, t: number, width: number, ignor
   if (error) throw new CommandError(error);
 }
 
+function checkHeight(doc: PlanDocument, wallId: Id, head: number): void {
+  const error = openingHeightError(doc, getWall(doc, wallId), head);
+  if (error) throw new CommandError(error);
+}
+
 interface PlaceBase {
   wallId: Id;
   t: number;
@@ -45,6 +50,7 @@ export const placeOpening = defineCommand<PlaceOpening, Id>({
     const width = checkSize(p.width, 'Width');
     const height = checkSize(p.height, 'Height');
     checkFit(doc, wall.id, p.t, width);
+    checkHeight(doc, wall.id, p.kind === 'window' ? checkSize(p.sill, 'Sill height', true) + height : height);
     const base = { id: ctx.newId(), levelId: wall.levelId, wallId: wall.id, t: p.t, width, height, side: p.side, hinge: p.hinge };
     let opening: Opening;
     if (p.kind === 'door') {
@@ -66,6 +72,7 @@ export const moveOpening = defineCommand<{ id: Id; wallId: Id; t: number; side?:
     const wall = getWall(doc, wallId);
     if (wall.levelId !== opening.levelId) throw new CommandError('Doors and windows stay on their own level.');
     checkFit(doc, wall.id, t, opening.width, id);
+    checkHeight(doc, wall.id, openingHead(opening));
     opening.wallId = wall.id;
     opening.t = t;
     if (side) opening.side = side;
@@ -103,6 +110,7 @@ export const updateOpenings = defineCommand<{ ids: Id[]; changes: OpeningChanges
         if (changes.windowStyle !== undefined) opening.style = changes.windowStyle;
         if (changes.sill !== undefined) opening.sill = checkSize(changes.sill, 'Sill height', true);
       }
+      if (changes.height !== undefined || changes.sill !== undefined) checkHeight(doc, opening.wallId, openingHead(opening));
     }
   },
 });

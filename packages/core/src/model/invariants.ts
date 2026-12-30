@@ -1,4 +1,5 @@
 import { produce } from 'immer';
+import { hostWallHeight, openingHead, OPENING_EPS, openingsOnWall, overlappingOpenings, separateOpenings } from '../openings/openings';
 import { fitStairsToLevels, stairConnectionProblem } from '../stairs/straight';
 import { lookLength, MIN_LOOK } from '../view/walk';
 import { ELEVATION_EPS, restackLevels, stackedElevation } from './levels';
@@ -90,6 +91,10 @@ export function checkInvariants(doc: PlanDocument): string[] {
   }
   if (totalWallLength > MAX_TOTAL_WALL_LENGTH) problems.push('the plan has more wall than Framewright can frame');
   for (const el of Object.values(doc.elements)) {
+    if (el.kind !== 'wall') continue;
+    for (const [x, y] of overlappingOpenings(openingsOnWall(doc, el.id))) problems.push(`${x.kind} ${x.id} overlaps ${y.kind} ${y.id}`);
+  }
+  for (const el of Object.values(doc.elements)) {
     if (el.kind === 'wallNode' && !usedNodes.has(el.id)) problems.push(`wall node ${el.id} is not used by any wall`);
     if (el.kind === 'dimension') {
       for (const end of [el.a, el.b]) {
@@ -108,6 +113,7 @@ export function checkInvariants(doc: PlanDocument): string[] {
       if (el.t - el.width / 2 < -LENGTH_EPS * 10 || el.t + el.width / 2 > length + LENGTH_EPS * 10) {
         problems.push(`${el.kind} ${el.id} extends past its wall`);
       }
+      if (openingHead(el) > hostWallHeight(doc, wall) + OPENING_EPS) problems.push(`${el.kind} ${el.id} is taller than its wall`);
     }
     if (el.kind === 'object') {
       if (!own(doc.catalogDefs, el.defId)) problems.push(`object ${el.id} references a missing catalog item`);
@@ -269,6 +275,21 @@ export function repairInvariants(input: PlanDocument): RepairResult {
         el.t = t;
         repairs.push(`Moved ${el.kind} ${el.id} back within its wall`);
       }
+      const top = wall?.kind === 'wall' ? hostWallHeight(d as PlanDocument, wall) : 0;
+      if (openingHead(el) > top + OPENING_EPS) {
+        if (el.kind === 'window' && el.height <= top) el.sill = top - el.height;
+        else if (el.kind === 'window') {
+          el.sill = 0;
+          el.height = top;
+        } else el.height = top;
+        repairs.push(`Lowered ${el.kind} ${el.id} to fit under the top of its wall`);
+      }
+    }
+    const placedAt = new Map(Object.values(d.elements).flatMap((el) => (el.kind === 'door' || el.kind === 'window' ? [[el.id, el.t] as const] : [])));
+    for (const id of separateOpenings(d as PlanDocument)) repairs.push(`Removed opening ${id} that overlapped another on a wall too short for both`);
+    for (const [id, t] of placedAt) {
+      const el = own(d.elements, id);
+      if (el && (el.kind === 'door' || el.kind === 'window') && Math.abs(el.t - t) > LENGTH_EPS) repairs.push(`Moved ${el.kind} ${id} off an overlapping opening`);
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'object') continue;
