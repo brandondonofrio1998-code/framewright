@@ -1,17 +1,28 @@
 import { z } from 'zod';
+import { isReservedId, MAX_CAD_PRIMS, MAX_COORD, MAX_ELEMENTS, MAX_LENGTH, MAX_OPENING } from './limits';
 
 export const PLAN_FORMAT_ID = 'framewright-plan';
 export const PLAN_FILE_EXTENSION = 'fwplan';
 export const CURRENT_SCHEMA_VERSION = 2;
 
-export const IdSchema = z.string().min(1).max(64);
+export const IdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((id) => !isReservedId(id), { message: 'is a reserved name' });
+
+/** Document ids name recovery files and travel over IPC, so they are limited to letters, digits and hyphens. */
+export const SAFE_DOC_ID = /^[A-Za-z0-9-]{1,64}$/;
+export const DocIdSchema = z.string().regex(SAFE_DOC_ID);
 export type Id = z.infer<typeof IdSchema>;
 
-const Length = z.number();
-const PositiveLength = z.number().positive();
-const NonNegativeLength = z.number().nonnegative();
+const Coord = z.number().min(-MAX_COORD).max(MAX_COORD);
+const Length = Coord;
+const PositiveLength = z.number().positive().max(MAX_LENGTH);
+const NonNegativeLength = z.number().nonnegative().max(MAX_LENGTH);
+const OpeningLength = z.number().positive().max(MAX_OPENING);
 
-export const Vec2Schema = z.object({ x: z.number(), y: z.number() });
+export const Vec2Schema = z.object({ x: Coord, y: Coord });
 export type Vec2 = z.infer<typeof Vec2Schema>;
 
 export const LengthFormatSchema = z.discriminatedUnion('system', [
@@ -83,9 +94,9 @@ export const MaterialSchema = z.object({
 export type MaterialDef = z.infer<typeof MaterialSchema>;
 
 export const Vec3Schema = z.object({
-  x: z.number().finite(),
-  y: z.number().finite(),
-  z: z.number().finite(),
+  x: Coord,
+  y: Coord,
+  z: Coord,
 });
 export type Vec3 = z.infer<typeof Vec3Schema>;
 
@@ -158,8 +169,8 @@ const openingBase = {
   wallId: IdSchema,
   /** Distance along the wall from node a to the opening's center. */
   t: Length,
-  width: PositiveLength,
-  height: PositiveLength,
+  width: OpeningLength,
+  height: OpeningLength,
   /** Swing side for doors, exterior side for windows, relative to the wall's a → b direction. */
   side: z.enum(['left', 'right']),
   /** Which jamb carries the hinge: the one nearer node a ('start') or node b ('end'). */
@@ -173,7 +184,7 @@ export const WindowSchema = z.object({
   ...openingBase,
   kind: z.literal('window'),
   /** Height of the bottom of the window above the wall's base. */
-  sill: NonNegativeLength,
+  sill: z.number().nonnegative().max(MAX_OPENING),
   style: z.enum(WINDOW_STYLES),
 });
 /** Named to avoid clashing with the DOM's `Window` in renderer code. */
@@ -248,12 +259,12 @@ export const CatalogObjectSchema = z.object({
   /** Height of the object's base above the level. */
   z: NonNegativeLength,
   /** Radians counter-clockwise from +x. Local +y points at the object's back. */
-  rotation: z.number(),
+  rotation: z.number().min(-1e6).max(1e6),
   /** Overrides of the definition's params. */
   params: z.record(z.string(), ParamValueSchema),
   hostWallId: IdSchema.optional(),
   /** Distance along the wall from node a to the object's center. */
-  hostT: z.number().optional(),
+  hostT: Length.optional(),
   side: z.enum(['left', 'right']).optional(),
 });
 export type CatalogObject = z.infer<typeof CatalogObjectSchema>;
@@ -289,7 +300,7 @@ export const RoofPlaneSchema = z.object({
   /** A point on the fascia. */
   eave: Vec2Schema,
   /** Height of the fascia, in inches. */
-  eaveZ: z.number().finite(),
+  eaveZ: Coord,
   /** Walls this roof was built from. */
   generatedFrom: z.array(IdSchema).max(64),
 });
@@ -391,7 +402,7 @@ export const ElectricalSchema = z.object({
   p: Vec2Schema,
   hostWallId: IdSchema.optional(),
   /** Distance along the wall from node a. */
-  hostT: z.number().nonnegative().optional(),
+  hostT: z.number().nonnegative().max(MAX_LENGTH).optional(),
   side: z.enum(['left', 'right']).optional(),
   /** Branch circuit, 1 through 20. Absent when the device is unassigned. */
   circuit: z.number().int().min(1).max(20).optional(),
@@ -410,7 +421,7 @@ export const PlumbingSchema = z.object({
   p: Vec2Schema,
   hostWallId: IdSchema.optional(),
   /** Distance along the wall from node a. */
-  hostT: z.number().nonnegative().optional(),
+  hostT: z.number().nonnegative().max(MAX_LENGTH).optional(),
   side: z.enum(['left', 'right']).optional(),
 });
 export type Plumbing = z.infer<typeof PlumbingSchema>;
@@ -539,7 +550,7 @@ export const DocumentSchema = z.object({
   format: z.literal(PLAN_FORMAT_ID),
   schemaVersion: z.literal(CURRENT_SCHEMA_VERSION),
   meta: z.object({
-    id: IdSchema,
+    id: DocIdSchema,
     title: z.string().max(200),
     created: z.string(),
     modified: z.string(),
@@ -552,7 +563,13 @@ export const DocumentSchema = z.object({
   materials: z.record(IdSchema, MaterialSchema),
   /** Catalog definitions used by objects in this plan. */
   catalogDefs: z.record(IdSchema, CatalogDefSchema),
-  elements: z.record(IdSchema, ElementSchema),
+  elements: z
+    .record(IdSchema, ElementSchema)
+    .refine((elements) => Object.keys(elements).length <= MAX_ELEMENTS, { message: `holds more than ${MAX_ELEMENTS} elements` })
+    .refine(
+      (elements) => Object.values(elements).reduce((n, el) => n + (el.kind === 'cad' ? el.prims.length : 0), 0) <= MAX_CAD_PRIMS,
+      { message: `holds more than ${MAX_CAD_PRIMS} reference-drawing shapes` },
+    ),
   /** Named plan-layer visibility. Absent means every layer is shown. The active id is one of these. */
   layerSets: z.array(LayerSetSchema).max(12).optional(),
   activeLayerSet: IdSchema.optional(),

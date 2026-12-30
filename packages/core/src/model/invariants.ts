@@ -1,7 +1,8 @@
 import { produce } from 'immer';
 import { lookLength, MIN_LOOK } from '../view/walk';
 import { ELEVATION_EPS, restackLevels, stackedElevation } from './levels';
-import type { Id, PlanDocument, Wall, WallNode } from './schema';
+import { MAX_SPAN, MAX_TOTAL_WALL_LENGTH, own, UNIT_EPS } from './limits';
+import type { Id, PlanDocument, Vec2, Wall, WallNode } from './schema';
 
 export const LENGTH_EPS = 1e-4;
 
@@ -10,10 +11,26 @@ function wallLength(a: WallNode, b: WallNode): number {
 }
 
 function hostLength(doc: PlanDocument, wall: Wall): number {
-  const a = doc.elements[wall.a];
-  const b = doc.elements[wall.b];
+  const a = own(doc.elements, wall.a);
+  const b = own(doc.elements, wall.b);
   return a?.kind === 'wallNode' && b?.kind === 'wallNode' ? wallLength(a, b) : 0;
 }
+
+function span(points: readonly Vec2[]): number {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of points) {
+    x0 = Math.min(x0, p.x);
+    y0 = Math.min(y0, p.y);
+    x1 = Math.max(x1, p.x);
+    y1 = Math.max(y1, p.y);
+  }
+  return Math.max(x1 - x0, y1 - y0, 0);
+}
+
+const isUnit = (v: Vec2) => Math.abs(Math.hypot(v.x, v.y) - 1) <= UNIT_EPS * 100;
+
+/** Thrown by `repairInvariants` when a file is ambiguous in a way that cannot be fixed without guessing. */
+export class UnrepairableError extends Error {}
 
 /** Returns human-readable descriptions of every broken invariant (empty = valid). */
 export function checkInvariants(doc: PlanDocument): string[] {
@@ -33,29 +50,30 @@ export function checkInvariants(doc: PlanDocument): string[] {
 
   if (doc.levelOrder.length === 0) problems.push('document has no levels');
   if (new Set(doc.levelOrder).size !== doc.levelOrder.length) problems.push('levelOrder has duplicates');
-  if (doc.levelOrder.length !== levelIds.length || doc.levelOrder.some((id) => !doc.levels[id])) {
+  if (doc.levelOrder.length !== levelIds.length || doc.levelOrder.some((id) => !own(doc.levels, id))) {
     problems.push('levelOrder does not match levels');
   }
   for (let i = 1; i < doc.levelOrder.length; i++) {
-    const below = doc.levels[doc.levelOrder[i - 1] ?? ''];
-    const level = doc.levels[doc.levelOrder[i] ?? ''];
+    const below = own(doc.levels, doc.levelOrder[i - 1] ?? '');
+    const level = own(doc.levels, doc.levelOrder[i] ?? '');
     if (below && level && Math.abs(level.elevation - stackedElevation(below, level)) > ELEVATION_EPS) {
       problems.push(`level ${level.name} is not stacked on ${below.name}`);
     }
   }
 
   for (const type of Object.values(doc.wallTypes)) {
-    for (const layer of type.layers) if (!doc.materials[layer.materialId]) problems.push(`wall type ${type.name} uses missing material`);
+    for (const layer of type.layers) if (!own(doc.materials, layer.materialId)) problems.push(`wall type ${type.name} uses missing material`);
     const [first, last] = type.coreIndex;
     if (first > last || last >= type.layers.length) problems.push(`wall type ${type.name} has an invalid core range`);
   }
 
   const usedNodes = new Set<Id>();
+  let totalWallLength = 0;
   for (const el of Object.values(doc.elements)) {
-    if (!doc.levels[el.levelId]) problems.push(`${el.kind} ${el.id} is on missing level`);
+    if (!own(doc.levels, el.levelId)) problems.push(`${el.kind} ${el.id} is on missing level`);
     if (el.kind !== 'wall') continue;
-    const a = doc.elements[el.a];
-    const b = doc.elements[el.b];
+    const a = own(doc.elements, el.a);
+    const b = own(doc.elements, el.b);
     usedNodes.add(el.a).add(el.b);
     if (a?.kind !== 'wallNode' || b?.kind !== 'wallNode') {
       problems.push(`wall ${el.id} references a missing node`);
@@ -63,21 +81,24 @@ export function checkInvariants(doc: PlanDocument): string[] {
     }
     if (el.a === el.b) problems.push(`wall ${el.id} starts and ends at the same node`);
     else if (wallLength(a, b) <= LENGTH_EPS) problems.push(`wall ${el.id} has zero length`);
+    else if (wallLength(a, b) > MAX_SPAN) problems.push(`wall ${el.id} is longer than ${MAX_SPAN} inches`);
+    totalWallLength += wallLength(a, b);
     if (a.levelId !== el.levelId || b.levelId !== el.levelId) problems.push(`wall ${el.id} uses nodes from another level`);
-    if (el.insulationId && doc.materials[el.insulationId]?.category !== 'insulation') problems.push(`wall ${el.id} has invalid insulation`);
-    if (!doc.wallTypes[el.typeId]) problems.push(`wall ${el.id} has missing wall type`);
+    if (el.insulationId && own(doc.materials, el.insulationId)?.category !== 'insulation') problems.push(`wall ${el.id} has invalid insulation`);
+    if (!own(doc.wallTypes, el.typeId)) problems.push(`wall ${el.id} has missing wall type`);
   }
+  if (totalWallLength > MAX_TOTAL_WALL_LENGTH) problems.push('the plan has more wall than Framewright can frame');
   for (const el of Object.values(doc.elements)) {
     if (el.kind === 'wallNode' && !usedNodes.has(el.id)) problems.push(`wall node ${el.id} is not used by any wall`);
     if (el.kind === 'dimension') {
       for (const end of [el.a, el.b]) {
         if (end.nodeId === undefined) continue;
-        const node = doc.elements[end.nodeId];
+        const node = own(doc.elements, end.nodeId);
         if (node?.kind !== 'wallNode' || node.levelId !== el.levelId) problems.push(`dimension ${el.id} references a missing node`);
       }
     }
     if (el.kind === 'door' || el.kind === 'window') {
-      const wall = doc.elements[el.wallId];
+      const wall = own(doc.elements, el.wallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) {
         problems.push(`${el.kind} ${el.id} references a missing wall`);
         continue;
@@ -88,27 +109,30 @@ export function checkInvariants(doc: PlanDocument): string[] {
       }
     }
     if (el.kind === 'object') {
-      if (!doc.catalogDefs[el.defId]) problems.push(`object ${el.id} references a missing catalog item`);
+      if (!own(doc.catalogDefs, el.defId)) problems.push(`object ${el.id} references a missing catalog item`);
       if (el.hostWallId !== undefined) {
-        const wall = doc.elements[el.hostWallId];
+        const wall = own(doc.elements, el.hostWallId);
         if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) problems.push(`object ${el.id} references a missing wall`);
       }
     }
     if (el.kind === 'camera' && lookLength(el.eye, el.target) < MIN_LOOK) problems.push(`camera ${el.id} has no look direction`);
     if (el.kind === 'roofPlane' && Math.hypot(el.up.x, el.up.y) < 0.5) problems.push(`roof ${el.id} has no slope direction`);
-    if (el.kind === 'foundation' && !doc.materials[el.materialId]) problems.push(`foundation ${el.id} references a missing material`);
+    if (el.kind === 'foundation' && !own(doc.materials, el.materialId)) problems.push(`foundation ${el.id} references a missing material`);
     if (el.kind === 'stair') {
-      if (Math.hypot(el.dir.x, el.dir.y) < 0.5) problems.push(`stair ${el.id} has no direction`);
-      const target = doc.levels[el.toLevelId];
+      if (!isUnit(el.dir) || (el.landing && !isUnit(el.landing.dir))) problems.push(`stair ${el.id} has no direction`);
+      const target = own(doc.levels, el.toLevelId);
       if (!target || target.id === el.levelId) problems.push(`stair ${el.id} does not arrive at a level above`);
     }
-    if (el.kind === 'deck' && Math.hypot(el.dir.x, el.dir.y) < 0.5) problems.push(`deck ${el.id} has no direction`);
+    if (el.kind === 'deck' && !isUnit(el.dir)) problems.push(`deck ${el.id} has no direction`);
+    if (el.kind === 'roofPlane' && span(el.polygon) > MAX_SPAN) problems.push(`roof ${el.id} is too large`);
+    if (el.kind === 'foundation' && span(el.polygon) > MAX_SPAN) problems.push(`foundation ${el.id} is too large`);
+    if (el.kind === 'site' && el.points && span(el.points) > MAX_SPAN) problems.push(`site ${el.id} is too large`);
     if (el.kind === 'electrical' && el.hostWallId) {
-      const wall = doc.elements[el.hostWallId];
+      const wall = own(doc.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) problems.push(`electrical ${el.id} references a missing wall`);
     }
     if (el.kind === 'plumbing' && el.hostWallId) {
-      const wall = doc.elements[el.hostWallId];
+      const wall = own(doc.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) problems.push(`plumbing ${el.id} references a missing wall`);
     }
     if (el.kind === 'site' && (el.role === 'lot' || el.role === 'contour') && (el.points?.length ?? 0) < 3) problems.push(`lot ${el.id} needs corners`);
@@ -131,16 +155,23 @@ export function repairInvariants(input: PlanDocument): RepairResult {
   const repairs: string[] = [];
   const doc = produce(input, (d) => {
     for (const table of [d.levels, d.wallTypes, d.materials, d.catalogDefs, d.elements] as Record<string, { id: string }>[]) {
-      for (const [key, value] of Object.entries(table)) {
+      const entries = Object.entries(table);
+      const claimed = new Map<string, string>();
+      for (const [key, value] of entries) {
+        const other = claimed.get(value.id);
+        if (other !== undefined) throw new UnrepairableError(`Entries ${other} and ${key} both claim the id ${value.id}.`);
+        claimed.set(value.id, key);
+      }
+      for (const [key, value] of entries) {
         if (key !== value.id) {
           delete table[key];
-          table[value.id] = value;
           repairs.push(`Re-keyed ${value.id}`);
         }
       }
+      for (const [key, value] of entries) if (key !== value.id) table[value.id] = value;
     }
 
-    const known = d.levelOrder.filter((id, i) => d.levels[id] && d.levelOrder.indexOf(id) === i);
+    const known = d.levelOrder.filter((id, i) => own(d.levels, id) && d.levelOrder.indexOf(id) === i);
     const missing = Object.values(d.levels)
       .filter((l) => !known.includes(l.id))
       .sort((x, y) => x.elevation - y.elevation)
@@ -149,14 +180,14 @@ export function repairInvariants(input: PlanDocument): RepairResult {
       d.levelOrder = [...known, ...missing];
       repairs.push('Rebuilt level order');
     }
-    const before = d.levelOrder.map((id) => d.levels[id]?.elevation);
+    const before = d.levelOrder.map((id) => own(d.levels, id)?.elevation);
     restackLevels(d.levels, d.levelOrder);
-    if (d.levelOrder.some((id, i) => Math.abs((d.levels[id]?.elevation ?? 0) - (before[i] ?? 0)) > ELEVATION_EPS)) {
+    if (d.levelOrder.some((id, i) => Math.abs((own(d.levels, id)?.elevation ?? 0) - (before[i] ?? 0)) > ELEVATION_EPS)) {
       repairs.push('Restacked level elevations');
     }
 
     for (const el of Object.values(d.elements)) {
-      if (!d.levels[el.levelId]) {
+      if (!own(d.levels, el.levelId)) {
         delete d.elements[el.id];
         repairs.push(`Removed ${el.kind} ${el.id} on a missing level`);
       }
@@ -165,8 +196,8 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'wall') continue;
       const wall = el as Wall;
-      const a = d.elements[wall.a];
-      const b = d.elements[wall.b];
+      const a = own(d.elements, wall.a);
+      const b = own(d.elements, wall.b);
       const broken =
         a?.kind !== 'wallNode' ||
         b?.kind !== 'wallNode' ||
@@ -177,7 +208,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
       if (broken) {
         delete d.elements[wall.id];
         repairs.push(`Removed invalid wall ${wall.id}`);
-      } else if (!d.wallTypes[wall.typeId]) {
+      } else if (!own(d.wallTypes, wall.typeId)) {
         if (fallbackType === undefined) {
           delete d.elements[wall.id];
           repairs.push(`Removed wall ${wall.id} with no wall type available`);
@@ -185,6 +216,23 @@ export function repairInvariants(input: PlanDocument): RepairResult {
           wall.typeId = fallbackType;
           repairs.push(`Assigned a default wall type to wall ${wall.id}`);
         }
+      }
+    }
+    for (const el of Object.values(d.elements)) {
+      if (el.kind === 'wall' && el.insulationId !== undefined && own(d.materials, el.insulationId)?.category !== 'insulation') {
+        delete el.insulationId;
+        repairs.push(`Removed missing insulation from wall ${el.id}`);
+      }
+    }
+    for (const el of Object.values(d.elements)) {
+      if (el.kind !== 'deck') continue;
+      const len = Math.hypot(el.dir.x, el.dir.y);
+      if (len < 0.5) {
+        delete d.elements[el.id];
+        repairs.push(`Removed deck ${el.id} with no direction`);
+      } else if (Math.abs(len - 1) > UNIT_EPS) {
+        el.dir = { x: el.dir.x / len, y: el.dir.y / len };
+        repairs.push(`Normalized the direction of deck ${el.id}`);
       }
     }
     const used = new Set<string>();
@@ -199,7 +247,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
       if (el.kind !== 'dimension') continue;
       for (const end of [el.a, el.b]) {
         if (end.nodeId === undefined) continue;
-        const node = d.elements[end.nodeId];
+        const node = own(d.elements, end.nodeId);
         if (node?.kind !== 'wallNode' || node.levelId !== el.levelId) {
           delete end.nodeId;
           repairs.push(`Detached dimension ${el.id} from a missing wall node`);
@@ -208,7 +256,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'door' && el.kind !== 'window') continue;
-      const wall = d.elements[el.wallId];
+      const wall = own(d.elements, el.wallId);
       const length = wall?.kind === 'wall' && wall.levelId === el.levelId ? hostLength(d, wall) : 0;
       if (el.width > length + LENGTH_EPS) {
         delete d.elements[el.id];
@@ -223,13 +271,13 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'object') continue;
-      if (!d.catalogDefs[el.defId]) {
+      if (!own(d.catalogDefs, el.defId)) {
         delete d.elements[el.id];
         repairs.push(`Removed object ${el.id} with a missing catalog item`);
         continue;
       }
       if (el.hostWallId !== undefined) {
-        const wall = d.elements[el.hostWallId];
+        const wall = own(d.elements, el.hostWallId);
         if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) {
           delete el.hostWallId;
           delete el.hostT;
@@ -240,7 +288,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'electrical' || !el.hostWallId) continue;
-      const wall = d.elements[el.hostWallId];
+      const wall = own(d.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) {
         delete el.hostWallId;
         delete el.hostT;
@@ -250,7 +298,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'plumbing' || !el.hostWallId) continue;
-      const wall = d.elements[el.hostWallId];
+      const wall = own(d.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) {
         delete el.hostWallId;
         delete el.hostT;
@@ -278,7 +326,7 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     }
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'foundation') continue;
-      if (el.polygon.length < 3 || !d.materials[el.materialId]) {
+      if (el.polygon.length < 3 || !own(d.materials, el.materialId)) {
         delete d.elements[el.id];
         repairs.push(`Removed foundation ${el.id}`);
       }
@@ -286,13 +334,23 @@ export function repairInvariants(input: PlanDocument): RepairResult {
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'stair') continue;
       const len = Math.hypot(el.dir.x, el.dir.y);
-      const target = d.levels[el.toLevelId];
+      const target = own(d.levels, el.toLevelId);
       if (len < 0.5 || !target || target.id === el.levelId) {
         delete d.elements[el.id];
         repairs.push(`Removed stair ${el.id}`);
-      } else if (Math.abs(len - 1) > 1e-6) {
-        el.dir = { x: el.dir.x / len, y: el.dir.y / len };
-        repairs.push(`Normalized the direction of stair ${el.id}`);
+      } else {
+        if (Math.abs(len - 1) > UNIT_EPS) {
+          el.dir = { x: el.dir.x / len, y: el.dir.y / len };
+          repairs.push(`Normalized the direction of stair ${el.id}`);
+        }
+        const landing = el.landing;
+        if (landing) {
+          const l = Math.hypot(landing.dir.x, landing.dir.y);
+          if (l < 0.5) {
+            delete d.elements[el.id];
+            repairs.push(`Removed stair ${el.id}`);
+          } else if (Math.abs(l - 1) > UNIT_EPS) landing.dir = { x: landing.dir.x / l, y: landing.dir.y / l };
+        }
       }
     }
   });
