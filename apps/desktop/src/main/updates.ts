@@ -1,12 +1,10 @@
 import { spawn } from 'node:child_process';
-import { createWriteStream, readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { app, dialog, net, shell, type BrowserWindow, type MessageBoxOptions } from 'electron';
-import { assetForPlatform, parseRelease, versionNewer } from '../shared/release';
+import { assetForPlatform, CHECKSUMS_ASSET, MAX_CHECKSUMS_BYTES, MAX_INSTALLER_BYTES, parseChecksums, parseRelease, versionNewer, type ReleaseAsset } from '../shared/release';
+import { downloadText, downloadVerified, UpdateDownloadError, type UpdateFetch, type VerifiedDownload } from './update-download';
 import { latestReleaseUrl } from '../shared/network-policy';
 import { setUpdatesEnabled } from './security';
 
@@ -74,7 +72,7 @@ export async function checkForUpdates(win: BrowserWindow | null, options: { prom
     if (!options.quiet) await info(win, `Framewright ${app.getVersion()} is the newest release.`, '');
     return;
   }
-  const asset = assetForPlatform(release.assets, process.platform);
+  const asset = assetForPlatform(release.assets, process.platform, release.version);
   if (!asset) {
     if (!options.quiet) await info(win, `Framewright ${release.version} is available.`, 'That release has no installer for this computer.');
     return;
@@ -88,23 +86,58 @@ export async function checkForUpdates(win: BrowserWindow | null, options: { prom
     detail: `This copy is ${app.getVersion()}. The download comes from the GitHub release.`,
   });
   if (download.response !== 0) return;
+  let staged: VerifiedDownload;
   try {
-    const file = await downloadAsset(asset.url, asset.name);
-    await installDownloaded(win, file);
-  } catch {
-    await info(win, 'The update could not be downloaded.', 'The app keeps working offline.');
+    staged = await downloadAsset(asset, release.assets);
+  } catch (error) {
+    console.error('Update download failed:', error);
+    const detail = error instanceof UpdateDownloadError ? `${error.message} Nothing was installed.` : 'The app keeps working offline.';
+    await info(win, 'The update could not be downloaded.', detail);
+    return;
+  }
+  try {
+    await installDownloaded(win, staged);
+  } catch (error) {
+    console.error('Update install failed:', error);
+    await rm(staged.dir, { recursive: true, force: true }).catch(() => undefined);
+    await info(win, 'The installer could not be opened.', `${error instanceof Error ? error.message : String(error)} Download it from the GitHub release instead.`);
   }
 }
 
-async function downloadAsset(url: string, name: string): Promise<string> {
-  const response = await net.fetch(url, { headers: { 'User-Agent': `Framewright/${app.getVersion()}` } });
-  if (!response.ok || !response.body) throw new Error(`Download failed ${response.status}`);
-  const file = join(tmpdir(), name);
-  await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream), createWriteStream(file));
-  return file;
+const fetchForUpdates: UpdateFetch = (url, init) => net.fetch(url, init);
+
+/** Downloads the release's checksum list, then the installer, which must match its listed SHA-256. */
+async function downloadAsset(asset: ReleaseAsset, assets: readonly ReleaseAsset[]): Promise<VerifiedDownload> {
+  const userAgent = `Framewright/${app.getVersion()}`;
+  const list = assets.filter((item) => item.name === CHECKSUMS_ASSET);
+  if (list.length !== 1) throw new UpdateDownloadError('That release has no checksum list, so it cannot be verified.');
+  const sums = parseChecksums(await downloadText(fetchForUpdates, list[0]!.url, userAgent, MAX_CHECKSUMS_BYTES));
+  const sha256 = sums.get(asset.name);
+  if (!sha256) throw new UpdateDownloadError('The checksum list does not cover this installer.');
+  return downloadVerified(fetchForUpdates, {
+    url: asset.url,
+    name: asset.name,
+    sha256,
+    ...(asset.size === undefined ? {} : { size: asset.size }),
+    maxBytes: MAX_INSTALLER_BYTES,
+    userAgent,
+  });
 }
 
-async function installDownloaded(win: BrowserWindow | null, file: string): Promise<void> {
+/** Starts the installer and resolves once it is running; rejects if it could not start. */
+function launchInstaller(file: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, [], { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function installDownloaded(win: BrowserWindow | null, staged: VerifiedDownload): Promise<void> {
+  const file = staged.file;
   if (process.platform === 'win32') {
     const choice = await ask(win, {
       type: 'question',
@@ -114,12 +147,16 @@ async function installDownloaded(win: BrowserWindow | null, file: string): Promi
       message: 'The installer is ready.',
       detail: 'Framewright will quit and open it.',
     });
-    if (choice.response !== 0) return;
-    spawn(file, [], { detached: true, stdio: 'ignore' }).unref();
+    if (choice.response !== 0) {
+      await rm(staged.dir, { recursive: true, force: true }).catch(() => undefined);
+      return;
+    }
+    await launchInstaller(file);
     app.quit();
     return;
   }
-  await shell.openPath(file);
+  const failure = await shell.openPath(file);
+  if (failure) throw new Error(failure);
   await info(win, 'The disk image is open.', 'Drag Framewright to Applications, then open the new copy.');
 }
 

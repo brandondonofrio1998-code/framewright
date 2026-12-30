@@ -13,6 +13,19 @@ const ALWAYS_ALLOWED_SCHEMES = new Set(['app:', 'userlib:', 'devtools:', 'data:'
 
 const UPDATE_REPO = '/brandondonofrio1998-code/framewright/';
 
+/** True for a release download URL, or a redirect it may take, on the hosts GitHub serves release assets from. */
+export function isUpdateDownloadUrl(rawUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+  if (url.host === 'github.com') return url.pathname.startsWith(`${UPDATE_REPO}releases/download/`);
+  return url.host === 'objects.githubusercontent.com' || url.host === 'release-assets.githubusercontent.com' || url.host === 'github-releases.githubusercontent.com';
+}
+
 /** Hosts used only while Help > Allow Update Checks is on. */
 function isUpdateUrl(url: URL): boolean {
   if (url.protocol !== 'https:') return false;

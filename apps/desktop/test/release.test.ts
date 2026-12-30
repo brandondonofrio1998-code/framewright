@@ -21,9 +21,9 @@ describe('release updates', () => {
   it('picks the installer for this computer and skips the portable build', () => {
     const release = parseRelease(body);
     expect(release?.version).toBe('0.2.0');
-    expect(assetForPlatform(release!.assets, 'win32')?.name).toBe('Framewright-0.2.0-setup.exe');
-    expect(assetForPlatform(release!.assets, 'darwin')?.name).toBe('Framewright-0.2.0-universal.dmg');
-    expect(assetForPlatform(release!.assets, 'linux')).toBeNull();
+    expect(assetForPlatform(release!.assets, 'win32', release!.version)?.name).toBe('Framewright-0.2.0-setup.exe');
+    expect(assetForPlatform(release!.assets, 'darwin', release!.version)?.name).toBe('Framewright-0.2.0-universal.dmg');
+    expect(assetForPlatform(release!.assets, 'linux', release!.version)).toBeNull();
     expect(parseRelease({})).toBeNull();
   });
 });
