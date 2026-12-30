@@ -492,8 +492,14 @@ const CadArcSchema = z.object({
   t: z.literal('arc'),
   c: Vec2Schema,
   r: z.number().positive().max(100_000),
-  start: z.number(),
-  sweep: z.number(),
+  /** Radians. */
+  start: z.number().min(-4 * Math.PI).max(4 * Math.PI),
+  /** Radians, positive counter-clockwise. A full circle is ±2π. */
+  sweep: z
+    .number()
+    .min(-2 * Math.PI - 1e-6)
+    .max(2 * Math.PI + 1e-6)
+    .refine((v) => v !== 0, { message: 'must not be zero' }),
 });
 const CadTextSchema = z.object({ t: z.literal('text'), p: Vec2Schema, s: z.string().max(250), size: z.number().positive().max(1000) });
 export const CadPrimSchema = z.discriminatedUnion('t', [CadLineSchema, CadPolylineSchema, CadArcSchema, CadTextSchema]);

@@ -39,11 +39,11 @@ function arcDistance(p: Vec2, c: Vec2, r: number, start: number, sweep: number):
   const end = (angle: number): Vec2 => ({ x: c.x + r * Math.cos(angle), y: c.y + r * Math.sin(angle) });
   const ang = Math.atan2(p.y - c.y, p.x - c.x);
   const sign = sweep < 0 ? -1 : 1;
-  let rel = ang - start;
-  const turn = sign * Math.PI * 2;
-  while (rel * sign < 0) rel += turn;
-  while (rel * sign >= Math.PI * 2) rel -= turn;
-  if (rel * sign <= Math.abs(sweep)) return Math.abs(Math.hypot(p.x - c.x, p.y - c.y) - r);
+  const full = Math.PI * 2;
+  if (!Number.isFinite(start) || !Number.isFinite(sweep)) return Infinity;
+  // Angle from start in the sweep's direction, in [0, 2π). Modulo, not a loop, so a large start angle stays cheap.
+  const rel = ((((ang - start) * sign) % full) + full) % full;
+  if (rel <= Math.abs(sweep)) return Math.abs(Math.hypot(p.x - c.x, p.y - c.y) - r);
   return Math.min(distance(p, end(start)), distance(p, end(start + sweep)));
 }
 

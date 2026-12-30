@@ -26,6 +26,7 @@ import { buildElevation } from '../elevate/elevation';
 import { buildPlanMeshes } from '../mesh/meshes';
 import { boundsOf } from '../geometry/vec2';
 import { buildPlanDisplayList } from '../display/plan';
+import { MAX_ARC_SEGMENTS } from '../model/limits';
 import type { FillId, PenId } from '../display/display-list';
 import type { Id, PlanDocument, Vec2 } from '../model/schema';
 import { fitDrawing, layoutElevationSheet, layoutSheet, SHEET_HEIGHT, SHEET_WIDTH, type PaperRect, type SheetLayout } from './layout';
@@ -218,8 +219,10 @@ function trace(page: PDFPage, pts: Vec2[], closed: boolean): void {
 
 /** A circular arc as cubic segments of at most 90 degrees. */
 function arcCurve(layout: SheetLayout, center: Vec2, radius: number, start: number, sweep: number) {
-  if (!(radius > 0) || sweep === 0) return [];
-  const steps = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2)));
+  if (!(radius > 0) || !Number.isFinite(start) || !Number.isFinite(sweep) || sweep === 0) return [];
+  // A sweep past a full turn only redraws the circle; clamp it so a hostile value cannot multiply the work.
+  sweep = Math.max(-Math.PI * 2, Math.min(Math.PI * 2, sweep));
+  const steps = Math.min(MAX_ARC_SEGMENTS, Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2))));
   const delta = sweep / steps;
   const at = (angle: number) => modelPoint(layout, { x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) });
   let angle = start;
