@@ -3,7 +3,23 @@ import type { FileHandle, FileRef, IpcResult, OpenedFile } from '../../../shared
 import { TEXTURE_URLS } from '../view3d/textures';
 import { blankDocument, documentTitle, getAppVersion, history, markSaved, replaceDocument, useDocument } from './store';
 
-let saving: Promise<boolean> | null = null;
+/**
+ * Every operation that writes the plan or replaces the document runs here, one at a time, in the
+ * order it was asked for. A save therefore always sees the document as it is when its turn comes,
+ * and nothing can replace the document while a save of it is still in flight.
+ */
+let lifecycle: Promise<unknown> = Promise.resolve();
+
+function enqueue<T>(task: () => Promise<T>): Promise<T> {
+  const run = lifecycle.then(task, task);
+  lifecycle = run.catch(() => undefined);
+  return run;
+}
+
+/** Waits for every queued save, open and replace to finish. For tests. */
+export function settled(): Promise<void> {
+  return lifecycle.then(() => undefined);
+}
 
 function serializeForSave(): { written: typeof history.doc; text: string } {
   const written = history.doc;
@@ -14,28 +30,68 @@ function serializeForSave(): { written: typeof history.doc; text: string } {
   return { written, text };
 }
 
-async function writeWith(save: (text: string) => Promise<IpcResult<FileRef> | null>): Promise<boolean> {
-  const { written, text } = serializeForSave();
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * `saved`: what was written is still the current document. `stale`: the write succeeded but the plan
+ * changed while it was in flight, so it stays dirty. `failed`: cancelled, refused, or an error.
+ */
+type WriteOutcome = 'saved' | 'stale' | 'failed';
+
+/** Writes the current document. Edits made while the write was in flight keep the plan dirty. */
+async function writeWith(save: (text: string) => Promise<IpcResult<FileRef> | null>): Promise<WriteOutcome> {
+  const { generation } = useDocument.getState();
+  let snapshot: ReturnType<typeof serializeForSave>;
+  try {
+    snapshot = serializeForSave();
+  } catch (error) {
+    await window.fw.app.showMessage({ type: 'error', message: 'The plan could not be saved.', detail: errorText(error) });
+    return 'failed';
+  }
+  const { written, text } = snapshot;
   const result = await save(text);
-  if (result === null) return false;
+  if (result === null) return 'failed';
   if (!result.ok) {
     await window.fw.app.showMessage({ type: 'error', message: 'The plan could not be saved.', detail: result.error });
-    return false;
+    return 'failed';
   }
-  markSaved(written, result.value);
-  await window.fw.autosave.clear(written.meta.id);
-  return true;
+  if (!markSaved(written, result.value, generation)) return 'failed';
+  if (history.doc !== written) return 'stale';
+  // Recovery is only obsolete when nothing changed after the snapshot; otherwise it may hold newer edits.
+  await clearRecovery(written.meta.id);
+  return 'saved';
 }
 
-function serialized(task: () => Promise<boolean>): Promise<boolean> {
-  saving ??= task().finally(() => {
-    saving = null;
-  });
-  return saving;
+async function clearRecovery(docId: string): Promise<void> {
+  try {
+    await window.fw.autosave.clear(docId);
+  } catch (error) {
+    console.error('Could not clear the recovery file:', error);
+  }
+}
+
+function saveAsNow(): Promise<WriteOutcome> {
+  return writeWith((text) => window.fw.file.saveAs(documentTitle(useDocument.getState()), text));
+}
+
+function saveNow(): Promise<WriteOutcome> {
+  // Read the file at the moment the save runs, not when it was asked for: a Save As may have run first.
+  const file = useDocument.getState().file;
+  if (!file) return saveAsNow();
+  return writeWith((text) => window.fw.file.save(file.handle, text));
+}
+
+/** Saves until the plan is clean, so edits made during one write are written by the next. */
+async function saveUntilClean(): Promise<boolean> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const outcome = await saveNow();
+    if (outcome !== 'stale') return outcome === 'saved';
+  }
+  return false;
 }
 
 export function saveAs(): Promise<boolean> {
-  return serialized(() => writeWith((text) => window.fw.file.saveAs(documentTitle(useDocument.getState()), text)));
+  return enqueue(async () => (await saveAsNow()) === 'saved');
 }
 
 /** Writes the derived materials list. The plan file and its saved state stay as they are. */
@@ -95,80 +151,111 @@ export async function exportGlb(): Promise<void> {
 }
 
 export function save(): Promise<boolean> {
-  const file = useDocument.getState().file;
-  if (!file) return saveAs();
-  return serialized(() => writeWith((text) => window.fw.file.save(file.handle, text)));
+  return enqueue(async () => (await saveNow()) === 'saved');
 }
 
-export async function saveAndClose(): Promise<void> {
-  if (await save()) window.fw.app.closeWindow();
+export function saveAndClose(): Promise<void> {
+  return enqueue(async () => {
+    if (await saveUntilClean()) window.fw.app.closeWindow();
+  });
+}
+
+/** Outcome of asking about unsaved changes. `discarded` names recovery to clear once the replacement has happened. */
+type DiscardDecision = { proceed: false } | { proceed: true; discarded: string | null };
+
+/** Asks to save unsaved changes. Runs inside the lifecycle queue. */
+async function decideDiscard(): Promise<DiscardDecision> {
+  const state = useDocument.getState();
+  if (!state.dirty) return { proceed: true, discarded: null };
+  const choice = await window.fw.app.confirmDiscard(documentTitle(state));
+  if (choice === 'cancel') return { proceed: false };
+  if (choice === 'save') return (await saveUntilClean()) ? { proceed: true, discarded: null } : { proceed: false };
+  return { proceed: true, discarded: state.doc.meta.id };
 }
 
 /** Asks to save unsaved changes. Returns false if the user cancelled. */
-export async function confirmDiscardChanges(): Promise<boolean> {
-  const state = useDocument.getState();
-  if (!state.dirty) return true;
-  const choice = await window.fw.app.confirmDiscard(documentTitle(state));
-  if (choice === 'cancel') return false;
-  if (choice === 'save') return save();
-  await window.fw.autosave.clear(state.doc.meta.id);
-  return true;
+export function confirmDiscardChanges(): Promise<boolean> {
+  return enqueue(async () => {
+    const decision = await decideDiscard();
+    if (decision.proceed && decision.discarded) await clearRecovery(decision.discarded);
+    return decision.proceed;
+  });
 }
 
-export async function newPlan(): Promise<void> {
-  if (!(await confirmDiscardChanges())) return;
-  replaceDocument(blankDocument(), null);
+/**
+ * Replaces the current document after asking about unsaved changes. `load` returns the new document,
+ * or null when it was cancelled or failed; the old document and its recovery are then left untouched.
+ */
+function replaceWith(load: () => Promise<(() => void) | null>): Promise<void> {
+  return enqueue(async () => {
+    const decision = await decideDiscard();
+    if (!decision.proceed) return;
+    const commit = await load();
+    if (!commit) return;
+    commit();
+    if (decision.discarded) await clearRecovery(decision.discarded);
+  });
 }
 
-async function showOpened(opened: OpenedFile): Promise<void> {
+export function newPlan(): Promise<void> {
+  return replaceWith(async () => () => replaceDocument(blankDocument(), null));
+}
+
+/** Parses an opened file. Returns how to show it, or null after telling the user why it could not be opened. */
+async function prepareOpened(opened: OpenedFile): Promise<(() => void) | null> {
   const result = loadDocument(opened.text);
   if (!result.ok) {
     await window.fw.app.showMessage({ type: 'error', message: `“${opened.displayName}” could not be opened.`, detail: result.error });
-    return;
+    return null;
   }
   const changedOnLoad = result.repairs.length > 0 || result.migratedFrom !== null;
-  replaceDocument(result.doc, { handle: opened.handle, displayName: opened.displayName, path: opened.path }, { dirty: changedOnLoad });
-  if (result.repairs.length > 0) {
-    await window.fw.app.showMessage({
-      type: 'warning',
-      message: `“${opened.displayName}” had problems that were fixed automatically.`,
-      detail: `${result.repairs.join('\n')}\n\nSave the plan to keep these fixes.`,
-    });
-  }
+  return () => {
+    replaceDocument(result.doc, { handle: opened.handle, displayName: opened.displayName, path: opened.path }, { dirty: changedOnLoad });
+    if (result.repairs.length > 0) {
+      void window.fw.app.showMessage({
+        type: 'warning',
+        message: `“${opened.displayName}” had problems that were fixed automatically.`,
+        detail: `${result.repairs.join('\n')}\n\nSave the plan to keep these fixes.`,
+      });
+    }
+  };
 }
 
-export async function openPlan(): Promise<void> {
-  if (!(await confirmDiscardChanges())) return;
-  const result = await window.fw.file.openDialog();
-  if (result === null) return;
-  if (!result.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The file could not be opened.', detail: result.error });
-    return;
-  }
-  await showOpened(result.value);
+export function openPlan(): Promise<void> {
+  return replaceWith(async () => {
+    const result = await window.fw.file.openDialog();
+    if (result === null) return null;
+    if (!result.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The file could not be opened.', detail: result.error });
+      return null;
+    }
+    return prepareOpened(result.value);
+  });
 }
 
-export async function openHandle(handle: FileHandle): Promise<void> {
-  if (!(await confirmDiscardChanges())) return;
-  const result = await window.fw.file.openHandle(handle);
-  if (!result.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The file could not be opened.', detail: result.error });
-    return;
-  }
-  await showOpened(result.value);
+export function openHandle(handle: FileHandle): Promise<void> {
+  return replaceWith(async () => {
+    const result = await window.fw.file.openHandle(handle);
+    if (!result.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The file could not be opened.', detail: result.error });
+      return null;
+    }
+    return prepareOpened(result.value);
+  });
 }
 
-export async function restoreRecovered(docId: string): Promise<void> {
-  if (!(await confirmDiscardChanges())) return;
-  const result = await window.fw.autosave.read(docId);
-  if (!result.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The recovered plan could not be read.', detail: result.error });
-    return;
-  }
-  const loaded = loadDocument(result.value.text);
-  if (!loaded.ok) {
-    await window.fw.app.showMessage({ type: 'error', message: 'The recovered plan is damaged.', detail: loaded.error });
-    return;
-  }
-  replaceDocument(loaded.doc, result.value.file, { dirty: true });
+export function restoreRecovered(docId: string): Promise<void> {
+  return replaceWith(async () => {
+    const result = await window.fw.autosave.read(docId);
+    if (!result.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The recovered plan could not be read.', detail: result.error });
+      return null;
+    }
+    const loaded = loadDocument(result.value.text);
+    if (!loaded.ok) {
+      await window.fw.app.showMessage({ type: 'error', message: 'The recovered plan is damaged.', detail: loaded.error });
+      return null;
+    }
+    return () => replaceDocument(loaded.doc, result.value.file, { dirty: true });
+  });
 }

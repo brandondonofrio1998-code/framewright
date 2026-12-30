@@ -67,3 +67,48 @@ export class AutosaveStore {
     await rm(this.fileFor(docId), { force: true });
   }
 }
+
+/**
+ * Orders recovery writes and clears for each document so they never overlap on disk, and drops a
+ * snapshot older than one already written for the same document by the same window. A clear queued
+ * after a write always runs after it, so a slow write cannot bring back a cleared entry.
+ */
+export class RecoveryWriter {
+  private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly latest = new Map<string, number>();
+
+  constructor(private readonly store: AutosaveStore) {}
+
+  private run<T>(docId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.chains.get(docId) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    const tail = next.catch(() => undefined);
+    this.chains.set(docId, tail);
+    void tail.then(() => {
+      if (this.chains.get(docId) === tail) this.chains.delete(docId);
+    });
+    return next;
+  }
+
+  /** `source` identifies the window, whose revisions only grow. Returns whether the snapshot was older than one on disk. */
+  write(source: string, revision: number, entry: Omit<StoredAutosave, 'savedAt'>): Promise<{ stale: boolean }> {
+    if (!isValidDocId(entry.docId)) return Promise.reject(new Error('Invalid document id'));
+    const key = `${source}\u0000${entry.docId}`;
+    return this.run(entry.docId, async () => {
+      if (revision <= (this.latest.get(key) ?? -Infinity)) return { stale: true };
+      await this.store.write(entry);
+      this.latest.set(key, revision);
+      return { stale: false };
+    });
+  }
+
+  clear(docId: string): Promise<void> {
+    if (!isValidDocId(docId)) return Promise.reject(new Error('Invalid document id'));
+    return this.run(docId, () => this.store.clear(docId));
+  }
+
+  /** Waits for every queued operation on a document. */
+  idle(docId: string): Promise<void> {
+    return (this.chains.get(docId) ?? Promise.resolve()).then(() => undefined);
+  }
+}

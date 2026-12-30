@@ -32,7 +32,7 @@ const pendingOsOpens: string[] = [];
 app.on('open-file', (event, path) => {
   event.preventDefault();
   const win = BrowserWindow.getAllWindows()[0];
-  if (services && win) services.requestOpen(win, path);
+  if (services && win) void services.requestOpen(win, path);
   else pendingOsOpens.push(path);
 });
 
@@ -48,7 +48,7 @@ if (!app.requestSingleInstanceLock()) {
     if (win.isMinimized()) win.restore();
     win.focus();
     const path = planPathFromArgv(argv);
-    if (path && services) services.requestOpen(win, path);
+    if (path && services) void services.requestOpen(win, path);
   });
   app.whenReady().then(start, (error: unknown) => {
     console.error(error);
@@ -81,7 +81,7 @@ function start(): void {
   void refreshMenu();
 
   const win = createMainWindow();
-  for (const path of pendingOsOpens.splice(0)) services.requestOpen(win, path);
+  for (const path of pendingOsOpens.splice(0)) void services.requestOpen(win, path);
   if (updatesEnabled() && !isTest) void checkForUpdates(win, { promptToEnable: false, quiet: true });
 
   app.on('activate', () => {

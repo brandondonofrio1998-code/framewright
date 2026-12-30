@@ -4,8 +4,8 @@ import { exists, writeFileAtomic } from './fs-utils';
 
 export const MAX_RECENT = 12;
 
-const samePath = (a: string, b: string) =>
-  process.platform === 'linux' ? a === b : a.toLowerCase() === b.toLowerCase();
+/** Paths arrive canonical (see `canonicalPath`), so equal files have equal paths and case is never folded. */
+const samePath = (a: string, b: string) => a === b;
 
 /** Most-recent-first list of plan paths, persisted as JSON in the app-data folder. */
 export class RecentFiles {
