@@ -7,11 +7,13 @@ import { roofRecipes, type RoofRecipe } from '../roofs/follow';
 import { openingSpan, openingsOnWall, reconcileOpenings, snapshotOpenings, type OpeningAnchor } from '../openings/openings';
 import { reconcileRooms, snapshotRoomPolygons } from '../rooms/rooms';
 import { attachNode, getNode, getWall, insertWall, splitWall, tidyGraph, wallEnds } from '../walls/graph';
+import { reconcileUtilities, snapshotUtilities, type UtilityAnchor } from '../walls/hosted';
 import { CommandError, defineCommand, type CommandContext } from './history';
 
 interface LayoutBefore {
   openings: Map<Id, OpeningAnchor>;
   objects: Map<Id, ObjectAnchor>;
+  utilities: Map<Id, UtilityAnchor>;
   rooms: Map<Id, Vec2[]>;
   roofs: RoofRecipe[];
   foundations: FoundationRecipe[];
@@ -19,7 +21,7 @@ interface LayoutBefore {
 
 /** Captured at the start of a wall command, so openings, objects and rooms can be matched afterwards. */
 function snapshotLayout(doc: PlanDocument): LayoutBefore {
-  return { openings: snapshotOpenings(doc), objects: snapshotObjects(doc), rooms: snapshotRoomPolygons(doc), roofs: roofRecipes(doc), foundations: foundationRecipes(doc) };
+  return { openings: snapshotOpenings(doc), objects: snapshotObjects(doc), utilities: snapshotUtilities(doc), rooms: snapshotRoomPolygons(doc), roofs: roofRecipes(doc), foundations: foundationRecipes(doc) };
 }
 
 /** Every command that changes the wall graph ends here, so nodes, dimensions, openings, objects and rooms stay consistent. */
@@ -27,6 +29,7 @@ function finishWallEdit(doc: PlanDocument, before: LayoutBefore, ctx: CommandCon
   tidyGraph(doc);
   reconcileOpenings(doc, before.openings);
   reconcileObjects(doc, before.objects);
+  reconcileUtilities(doc, before.utilities);
   reconcileRooms(doc, before.rooms, ctx);
   applyRoofRecipes(doc, before.roofs, ctx);
   applyFoundationRecipes(doc, before.foundations, ctx);

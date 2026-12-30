@@ -1,6 +1,7 @@
 import { DOOR_STYLES, WINDOW_STYLES, type Door, type DoorStyle, type Id, type Opening, type PlanDocument, type WindowOpening, type WindowStyle } from '../model/schema';
 import { isOpening, openingFitError, openingHead, openingHeightError } from '../openings/openings';
 import { getWall } from '../walls/graph';
+import { isHostedUtility, UTILITY_OPENING_CLEARANCE } from '../walls/hosted';
 import { CommandError, defineCommand } from './history';
 
 const MAX_SIZE = 10_000;
@@ -23,6 +24,12 @@ function checkFit(doc: PlanDocument, wallId: Id, t: number, width: number, ignor
   if (!Number.isFinite(t)) throw new CommandError('That position is out of range.');
   const error = openingFitError(doc, wall, t, width, ignoreId);
   if (error) throw new CommandError(error);
+  for (const el of Object.values(doc.elements)) {
+    if (!isHostedUtility(el) || el.hostWallId !== wall.id || el.hostT === undefined) continue;
+    if (Math.abs(el.hostT - t) < width / 2 + UTILITY_OPENING_CLEARANCE) {
+      throw new CommandError(el.kind === 'electrical' ? `A ${el.device} is in the way. Move it first.` : 'A plumbing fixture is in the way. Move it first.');
+    }
+  }
 }
 
 function checkHeight(doc: PlanDocument, wallId: Id, head: number): void {

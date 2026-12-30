@@ -1,6 +1,7 @@
 import { produce } from 'immer';
 import { hostWallHeight, openingHead, OPENING_EPS, openingsOnWall, overlappingOpenings, separateOpenings } from '../openings/openings';
 import { fitStairsToLevels, stairConnectionProblem } from '../stairs/straight';
+import { reconcileUtilities, utilityFitError } from '../walls/hosted';
 import { lookLength, MIN_LOOK } from '../view/walk';
 import { ELEVATION_EPS, restackLevels, stackedElevation } from './levels';
 import { MAX_SPAN, MAX_TOTAL_WALL_LENGTH, own, UNIT_EPS } from './limits';
@@ -137,10 +138,20 @@ export function checkInvariants(doc: PlanDocument): string[] {
     if (el.kind === 'electrical' && el.hostWallId) {
       const wall = own(doc.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) problems.push(`electrical ${el.id} references a missing wall`);
+      else if (el.hostT === undefined || !el.side) problems.push(`electrical ${el.id} is missing its place on the wall`);
+      else {
+        const misfit = utilityFitError(doc, wall, el.hostT);
+        if (misfit) problems.push(`electrical ${el.id} ${misfit}`);
+      }
     }
     if (el.kind === 'plumbing' && el.hostWallId) {
       const wall = own(doc.elements, el.hostWallId);
       if (wall?.kind !== 'wall' || wall.levelId !== el.levelId) problems.push(`plumbing ${el.id} references a missing wall`);
+      else if (el.hostT === undefined || !el.side) problems.push(`plumbing ${el.id} is missing its place on the wall`);
+      else {
+        const misfit = utilityFitError(doc, wall, el.hostT);
+        if (misfit) problems.push(`plumbing ${el.id} ${misfit}`);
+      }
     }
     if (el.kind === 'site' && (el.role === 'lot' || el.role === 'contour') && (el.points?.length ?? 0) < 3) problems.push(`lot ${el.id} needs corners`);
     if (el.kind === 'site' && el.role === 'contour' && el.grade === undefined) problems.push(`contour ${el.id} needs a grade`);
@@ -328,6 +339,15 @@ export function repairInvariants(input: PlanDocument): RepairResult {
         repairs.push(`Detached plumbing ${el.id} from a missing wall`);
       }
     }
+    for (const el of Object.values(d.elements)) {
+      if ((el.kind === 'electrical' || el.kind === 'plumbing') && el.hostWallId && (el.hostT === undefined || !el.side)) {
+        delete el.hostWallId;
+        delete el.hostT;
+        delete el.side;
+        repairs.push(`Detached ${el.kind} ${el.id} with no place on its wall`);
+      }
+    }
+    for (const id of reconcileUtilities(d as PlanDocument, new Map())) repairs.push(`Removed a wall device or fixture (${id}) that no longer fit its wall`);
     for (const el of Object.values(d.elements)) {
       if (el.kind !== 'camera') continue;
       if (lookLength(el.eye, el.target) < MIN_LOOK) {
