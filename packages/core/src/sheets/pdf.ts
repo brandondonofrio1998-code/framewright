@@ -26,7 +26,6 @@ import { buildElevation } from '../elevate/elevation';
 import { buildPlanMeshes } from '../mesh/meshes';
 import { boundsOf } from '../geometry/vec2';
 import { buildPlanDisplayList } from '../display/plan';
-import fontkit from '@pdf-lib/fontkit';
 import { MAX_ARC_SEGMENTS } from '../model/limits';
 import type { FillId, PenId } from '../display/display-list';
 import type { Id, PlanDocument, Vec2 } from '../model/schema';
@@ -91,9 +90,15 @@ function fitText(font: SheetFont, text: string): string {
   return out;
 }
 
+/** The font engine pdf-lib needs to embed a TrueType or OpenType font, such as `@pdf-lib/fontkit`. */
+export type SheetFontkit = Parameters<PDFDocument['registerFontkit']>[0];
+
 export interface SheetPdfOptions {
-  /** A TrueType or OpenType font to draw text with, embedded as a subset. Without one, the sheet uses Helvetica. */
-  font?: Uint8Array;
+  /**
+   * A TrueType or OpenType font to draw text with, embedded as a subset, and the font engine to read it.
+   * The engine is passed in so the core does not bundle it. Without a font, the sheet uses Helvetica.
+   */
+  font?: { bytes: Uint8Array; fontkit: SheetFontkit };
 }
 
 export interface SheetPdfResult {
@@ -115,8 +120,8 @@ export async function sheetPdfWithReport(doc: PlanDocument, levelId: Id, options
   const page = pdf.addPage([SHEET_WIDTH * PT, SHEET_HEIGHT * PT]);
   let font: SheetFont;
   if (options.font) {
-    pdf.registerFontkit(fontkit);
-    font = await pdf.embedFont(options.font, { subset: true });
+    pdf.registerFontkit(options.font.fontkit);
+    font = await pdf.embedFont(options.font.bytes, { subset: true });
   } else font = await pdf.embedFont(StandardFonts.Helvetica);
   const coverage = { supported: new Set(font.getCharacterSet()), replaced: new Set<string>() };
   fontCoverage.set(font, coverage);
