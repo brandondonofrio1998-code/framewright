@@ -23,14 +23,14 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "fast-check": "^4.10.2",
-    "globals": "^17.13.0",
+    "globals": "^17.15.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1",
-    "vitest": "^5.0.5"
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "electron@45.2.1": true
