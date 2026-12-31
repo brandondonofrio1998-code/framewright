@@ -192,7 +192,7 @@ describe('opening drawing and picking', () => {
     const styles: Partial<PlaceOpening>[] = [
       ...(['hinged', 'double', 'pocket', 'sliding', 'bifold'] as Door['style'][]).map((style) => ({ style })),
       ...(['double-hung', 'casement', 'slider', 'awning', 'fixed'] as WindowOpening['style'][]).map(
-        (style) => ({ kind: 'window', style, sill: 30 }) as Partial<PlaceOpening>,
+        (style) => ({ kind: 'window', style, sill: 30, height: 48 }) as Partial<PlaceOpening>,
       ),
     ];
     const ids = styles.map((extra, i) => s.ok(s.place(wall!, 60 + i * 100, extra)));

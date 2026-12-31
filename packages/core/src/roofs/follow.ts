@@ -1,14 +1,16 @@
 import type { Id, PlanDocument, RoofPlane, Vec2 } from '../model/schema';
+import { definedPitches, type HipPitches } from './hip';
 import { dot, sub } from '../geometry/vec2';
 import { rectangularOutline, type RectOutline } from './outline';
 import { roofEdges } from './shape';
 
 export interface RoofRecipe {
   levelId: Id;
-  kind: 'gable' | 'hip';
+  /** null: a roof whose recipe is unknown (an older file whose planes could not be read back). */
+  kind: 'gable' | 'hip' | null;
   pitch: number;
   overhang: number;
-  pitches: { x0: number; x1: number; y0: number; y1: number };
+  pitches: HipPitches;
 }
 
 type Side = 'x0' | 'x1' | 'y0' | 'y1';
@@ -24,9 +26,15 @@ export function roofRecipes(doc: PlanDocument): RoofRecipe[] {
   }
   const recipes: RoofRecipe[] = [];
   for (const [levelId, planes] of byLevel) {
+    const stored = planes.find((plane) => plane.recipe)?.recipe;
+    if (stored) {
+      recipes.push({ levelId, kind: stored.kind, pitch: stored.pitch, overhang: stored.overhang, pitches: definedPitches(stored.pitches) });
+      continue;
+    }
+    // A roof saved before recipes were stored: read the recipe back from its planes.
     const outline = rectangularOutline(doc, levelId);
     const recipe = outline.ok ? recipeFor(levelId, planes, outline.rect) : shapeRecipe(doc, levelId, planes);
-    if (recipe) recipes.push(recipe);
+    recipes.push(recipe ?? { levelId, kind: null, pitch: planes[0]?.pitch ?? 6, overhang: 12, pitches: {} });
   }
   return recipes;
 }
@@ -56,11 +64,14 @@ function shapeRecipe(doc: PlanDocument, levelId: Id, planes: RoofPlane[]): RoofR
 }
 
 function recipeFor(levelId: Id, planes: RoofPlane[], rect: RectOutline): RoofRecipe | null {
+  // A per-wall pitch can clip one slope into several fragments; they share an eave and a pitch.
   const sides = new Map<Side, RoofPlane>();
   for (const plane of planes) {
     const side = sideOf(plane.up);
-    if (!side || sides.has(side)) return null;
-    sides.set(side, plane);
+    if (!side) return null;
+    const seen = sides.get(side);
+    if (seen && (Math.abs(seen.pitch - plane.pitch) > 0.05 || Math.abs(overhangOf(seen, rect, side) - overhangOf(plane, rect, side)) > 0.05)) return null;
+    if (!seen) sides.set(side, plane);
   }
   const overhangs = [...sides].map(([side, plane]) => overhangOf(plane, rect, side));
   if (overhangs.some((value) => !(value >= -0.05) || value > 48.05)) return null;
@@ -70,13 +81,14 @@ function recipeFor(levelId: Id, planes: RoofPlane[], rect: RectOutline): RoofRec
   const y1 = sides.get('y1');
   const x0 = sides.get('x0');
   const x1 = sides.get('x1');
-  if (planes.length === 2 && y0 && y1 && close([y0.pitch, y1.pitch])) {
+  const count = sides.size;
+  if (count === 2 && y0 && y1 && close([y0.pitch, y1.pitch])) {
     return { levelId, kind: 'gable', pitch: y0.pitch, overhang, pitches: { x0: y0.pitch, x1: y0.pitch, y0: y0.pitch, y1: y1.pitch } };
   }
-  if (planes.length === 2 && x0 && x1 && close([x0.pitch, x1.pitch])) {
+  if (count === 2 && x0 && x1 && close([x0.pitch, x1.pitch])) {
     return { levelId, kind: 'gable', pitch: x0.pitch, overhang, pitches: { x0: x0.pitch, x1: x1.pitch, y0: x0.pitch, y1: x0.pitch } };
   }
-  if (planes.length === 4 && x0 && x1 && y0 && y1) {
+  if (count === 4 && x0 && x1 && y0 && y1) {
     return { levelId, kind: 'hip', pitch: y0.pitch, overhang, pitches: { x0: x0.pitch, x1: x1.pitch, y0: y0.pitch, y1: y1.pitch } };
   }
   return null;

@@ -1,5 +1,6 @@
 import { distance, normalize, perp, sub } from '../geometry/vec2';
 import { defaultWallHeight } from '../model/levels';
+import { GeometryBudgetError, MAX_RUN_CENTERS } from '../model/limits';
 import type { Id, Opening, PlanDocument, Vec2 } from '../model/schema';
 import { openingSpan, openingsOnWall } from '../openings/openings';
 import { wallsOnLevel } from '../walls/graph';
@@ -53,6 +54,9 @@ export function jackCount(clearWidth: number): number {
 /** Stud centers from one end to the other, 16" apart, with a stud flush at each end. */
 export function studCenters(length: number, spacing = STUD_SPACING): number[] {
   if (length < PLATE + 1e-3) return length > 1 ? [length / 2] : [];
+  if (!(spacing > 0) || !Number.isFinite(length) || length / spacing > MAX_RUN_CENTERS) {
+    throw new GeometryBudgetError(`A ${Math.round(length)}-inch run is too long to frame.`);
+  }
   const inset = PLATE / 2;
   const last = length - inset;
   const centers: number[] = [];

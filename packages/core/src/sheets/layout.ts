@@ -13,6 +13,27 @@ const TITLE_HEIGHT = 1.5;
 const SCHEDULE_WIDTH = 8;
 /** Paper inches for the front elevation when the plan has walls. */
 const ELEVATION_HEIGHT = 6.5;
+/** Paper inches from the top of a schedule box to the first row's baseline, and between rows. */
+export const SCHEDULE_FIRST_ROW = 0.62;
+export const SCHEDULE_ROW_PITCH = 0.32;
+/** Paper inches kept clear under the last row. */
+const SCHEDULE_FOOT = 0.2;
+
+/** How many schedule rows fit in a box of this height. */
+export function scheduleCapacity(height: number): number {
+  return Math.max(0, Math.floor((height - SCHEDULE_FIRST_ROW - SCHEDULE_FOOT) / SCHEDULE_ROW_PITCH) + 1);
+}
+
+/** A sheet that continues the opening schedule in columns. */
+export interface ScheduleSheet {
+  sheetNumber: number;
+  border: PaperRect;
+  title: PaperRect;
+  columns: { box: PaperRect; rows: ScheduleRow[] }[];
+  titleText: string;
+  levelName: string;
+  date: string;
+}
 
 /** Model inches represented by one paper inch, and the label printed in the title block. Largest drawing first. */
 export const SHEET_SCALES: { modelPerPaper: number; label: string }[] = [
@@ -55,7 +76,12 @@ export interface SheetLayout {
   center: Vec2;
   /** Opening schedule, to the right of the plan. Null when the level has no doors or windows. */
   schedule: PaperRect | null;
+  /** Rows printed on this sheet. Every row of the schedule is on this sheet or a continuation sheet. */
   scheduleRows: ScheduleRow[];
+  /** Rows that did not fit, printed on continuation sheets after the elevations. */
+  scheduleOverflow: ScheduleRow[];
+  /** A line under the last printed row when the schedule continues, such as "Continued on sheet 3". */
+  scheduleNote: string | null;
   /** Front elevation, the left half of the band above the title block. Null when the plan has no walls. */
   elevation: PaperRect | null;
   /** Section through the middle, the right half of that band. Null when the plan has no walls. */
@@ -87,6 +113,12 @@ export function layoutSheet(doc: PlanDocument, levelId: Id): SheetLayout {
     h: border.h - TITLE_HEIGHT - elevationH,
   };
   const schedule: PaperRect | null = scheduleW > 0 ? { x: border.x + viewport.w, y: viewport.y, w: scheduleW, h: viewport.h } : null;
+  const capacity = schedule ? scheduleCapacity(schedule.h) : 0;
+  // When the schedule overflows, its last line on this sheet says where it continues.
+  const shown = rows.length <= capacity ? rows : rows.slice(0, Math.max(0, capacity - 1));
+  const overflow = rows.slice(shown.length);
+  const baseSheets = hasWalls ? 2 : 1;
+  const continuation = continuationSheetCount(overflow.length);
   const bounds = itemBounds(buildPlanDisplayList(doc, levelId));
   const auto = fitDrawing(bounds, viewport);
   const picked = SHEET_SCALES.find((scale) => scale.modelPerPaper === doc.settings.sheetScale);
@@ -102,16 +134,48 @@ export function layoutSheet(doc: PlanDocument, levelId: Id): SheetLayout {
     scaleLabel: picked?.label ?? auto.scaleLabel,
     center: auto.center,
     schedule,
-    scheduleRows: rows,
+    scheduleRows: shown,
+    scheduleOverflow: overflow,
+    scheduleNote: overflow.length > 0 ? `Continued on sheet ${baseSheets + 1} (${overflow.length} more)` : null,
     elevation,
     section,
     panels: [],
     sheetNumber: 1,
-    sheetCount: hasWalls ? 2 : 1,
+    sheetCount: baseSheets + continuation,
     titleText: doc.meta.title.trim() || 'Untitled',
     levelName: level?.name ?? '',
     date,
   };
+}
+
+/** Full-height schedule columns across one continuation sheet. */
+function continuationColumns(): PaperRect[] {
+  const border: PaperRect = { x: MARGIN, y: MARGIN, w: SHEET_WIDTH - MARGIN * 2, h: SHEET_HEIGHT - MARGIN * 2 };
+  const count = Math.max(1, Math.floor(border.w / SCHEDULE_WIDTH));
+  const y = border.y + TITLE_HEIGHT;
+  return Array.from({ length: count }, (_, i) => ({ x: border.x + i * SCHEDULE_WIDTH, y, w: SCHEDULE_WIDTH, h: border.h - TITLE_HEIGHT }));
+}
+
+function continuationSheetCount(rows: number): number {
+  if (rows === 0) return 0;
+  const columns = continuationColumns();
+  const perSheet = columns.reduce((sum, box) => sum + scheduleCapacity(box.h), 0);
+  return Math.ceil(rows / perSheet);
+}
+
+/** Sheets that carry the opening schedule rows the plan sheet had no room for. Empty when it all fit. */
+export function layoutScheduleSheets(doc: PlanDocument, levelId: Id): ScheduleSheet[] {
+  const plan = layoutSheet(doc, levelId);
+  const rows = [...plan.scheduleOverflow];
+  const first = plan.sheetCount - continuationSheetCount(rows.length) + 1;
+  const border: PaperRect = { x: MARGIN, y: MARGIN, w: SHEET_WIDTH - MARGIN * 2, h: SHEET_HEIGHT - MARGIN * 2 };
+  const title: PaperRect = { x: border.x, y: border.y, w: border.w, h: TITLE_HEIGHT };
+  const sheets: ScheduleSheet[] = [];
+  while (rows.length > 0) {
+    const columns = continuationColumns().map((box) => ({ box, rows: rows.splice(0, scheduleCapacity(box.h)) })).filter((column) => column.rows.length > 0);
+    sheets.push({ sheetNumber: first + sheets.length, border, title, columns, titleText: plan.titleText, levelName: plan.levelName, date: plan.date });
+  }
+  return sheets;
 }
 
 /** The second ARCH D sheet: back, left, and right elevations, plus a section from the left. Null when the plan has no walls. */
@@ -139,6 +203,8 @@ export function layoutElevationSheet(doc: PlanDocument, levelId: Id): SheetLayou
     center: { x: 0, y: 0 },
     schedule: null,
     scheduleRows: [],
+    scheduleOverflow: [],
+    scheduleNote: null,
     elevation: null,
     section: null,
     panels: [

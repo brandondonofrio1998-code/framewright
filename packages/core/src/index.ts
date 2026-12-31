@@ -1,5 +1,6 @@
 export * from './units/length';
 export * from './model/schema';
+export * from './model/limits';
 export * from './model/defaults';
 export * from './model/levels';
 export * from './model/layers';

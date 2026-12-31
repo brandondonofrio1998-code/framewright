@@ -1,4 +1,5 @@
 import { distance, projectOnSegment } from '../geometry/vec2';
+import { defaultWallHeight } from '../model/levels';
 import type { Door, Id, Opening, PlanDocument, Vec2, Wall, WindowOpening } from '../model/schema';
 import { formatLength } from '../units/length';
 
@@ -37,6 +38,56 @@ export function wallLength(doc: PlanDocument, wall: Wall): number {
 /** The opening's extent along its wall, as distances from node a. */
 export function openingSpan(o: Pick<Opening, 't' | 'width'>): [number, number] {
   return [o.t - o.width / 2, o.t + o.width / 2];
+}
+
+/** The wall's height above its own base: its own height, or the level's default. */
+export function hostWallHeight(doc: PlanDocument, wall: Wall): number {
+  if (wall.height !== null) return wall.height;
+  return Object.hasOwn(doc.levels, wall.levelId) ? defaultWallHeight(doc.levels, doc.levelOrder, wall.levelId) : 0;
+}
+
+/** Height of the opening's head above the wall's base. */
+export function openingHead(o: Pick<Opening, 'kind' | 'height'> & { sill?: number }): number {
+  return o.kind === 'window' ? (o.sill ?? 0) + o.height : o.height;
+}
+
+/** Why an opening whose head sits `head` above the wall base can't go on `wall`, or null if it fits under the top. */
+export function openingHeightError(doc: PlanDocument, wall: Wall, head: number): string | null {
+  const top = hostWallHeight(doc, wall);
+  if (head > top + OPENING_EPS) return `The opening is taller than its ${formatLength(top, doc.settings.lengthFormat)} wall.`;
+  return null;
+}
+
+/** Pairs of openings on one wall whose spans overlap. */
+export function overlappingOpenings(openings: readonly Opening[]): [Opening, Opening][] {
+  const sorted = [...openings].sort((x, y) => openingSpan(x)[0] - openingSpan(y)[0]);
+  const pairs: [Opening, Opening][] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      const a = sorted[i]!;
+      const b = sorted[j]!;
+      if (openingSpan(b)[0] >= openingSpan(a)[1] - OPENING_EPS) break;
+      pairs.push([a, b]);
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Lays out openings of the given widths in order along a wall, each as near its wanted center as it
+ * can be without overlapping its neighbors or leaving the wall. Returns the centers, or null when
+ * they do not all fit.
+ */
+export function packOpenings(length: number, wanted: readonly { t: number; width: number }[]): number[] | null {
+  const n = wanted.length;
+  const start = wanted.map((o) => Math.min(Math.max(o.t - o.width / 2, 0), length - o.width));
+  for (let i = 1; i < n; i++) start[i] = Math.max(start[i]!, start[i - 1]! + wanted[i - 1]!.width);
+  for (let i = n - 1; i >= 0; i--) {
+    const limit = i === n - 1 ? length : start[i + 1]!;
+    start[i] = Math.min(start[i]!, limit - wanted[i]!.width);
+  }
+  if (n > 0 && start[0]! < -OPENING_EPS) return null;
+  return start.map((s, i) => s + wanted[i]!.width / 2);
 }
 
 /** Why an opening of `width` centred at `t` can't go on `wall`, or null if it fits. */
@@ -132,9 +183,11 @@ function wallThrough(doc: PlanDocument, levelId: Id, p: Vec2, prefer: Id): { wal
  * - a wall that moved rigidly carries its openings;
  * - when one end moved, openings keep their distance from the end that stayed;
  * - when a wall was split or merged, each opening goes to the wall now under its center;
- * - openings whose wall is gone (or too short for them) are removed.
+ * - openings whose wall is gone (or too short for them) are removed;
+ * - openings that would overlap on a shorter wall are moved apart, or removed when they cannot all fit.
  */
 export function reconcileOpenings(doc: PlanDocument, before: Map<Id, OpeningAnchor>): void {
+  const wanted = new Map<Id, number>();
   for (const el of Object.values(doc.elements)) {
     if (!isOpening(el)) continue;
     const anchor = before.get(el.id);
@@ -172,6 +225,43 @@ export function reconcileOpenings(doc: PlanDocument, before: Map<Id, OpeningAnch
       continue;
     }
     el.wallId = wall.id;
+    wanted.set(el.id, t);
     el.t = clampOpeningT(len, el.width, t);
   }
+  separateOpenings(doc, wanted);
+}
+
+/**
+ * Moves openings on each wall apart so none overlap, keeping their order. When a wall is too short
+ * for all of them, the one wanted furthest off the wall goes first, as a too-wide opening does.
+ * Returns the ids it removed.
+ */
+export function separateOpenings(doc: PlanDocument, wanted: ReadonlyMap<Id, number> = new Map()): Id[] {
+  const removed: Id[] = [];
+  const byWall = new Map<Id, Opening[]>();
+  for (const el of Object.values(doc.elements)) if (isOpening(el)) byWall.set(el.wallId, [...(byWall.get(el.wallId) ?? []), el]);
+  for (const [wallId, openings] of byWall) {
+    const wall = doc.elements[wallId];
+    if (wall?.kind !== 'wall' || overlappingOpenings(openings).length === 0) continue;
+    const len = wallLength(doc, wall);
+    const live = [...openings].sort((x, y) => (wanted.get(x.id) ?? x.t) - (wanted.get(y.id) ?? y.t));
+    for (;;) {
+      const centers = packOpenings(len, live.map((o) => ({ t: wanted.get(o.id) ?? o.t, width: o.width })));
+      if (centers) {
+        live.forEach((o, i) => (o.t = centers[i]!));
+        break;
+      }
+      const overflow = (o: Opening) => {
+        const t = wanted.get(o.id) ?? o.t;
+        return Math.max(0, o.width / 2 - t, t + o.width / 2 - len);
+      };
+      let drop = live.length - 1;
+      for (let i = 0; i < live.length; i++) if (overflow(live[i]!) > overflow(live[drop]!)) drop = i;
+      const [gone] = live.splice(drop, 1);
+      if (!gone) break;
+      delete doc.elements[gone.id];
+      removed.push(gone.id);
+    }
+  }
+  return removed;
 }

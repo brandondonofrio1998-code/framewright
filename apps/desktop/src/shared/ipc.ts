@@ -67,6 +67,8 @@ export interface AutosavePayload {
   title: string;
   handle: FileHandle | null;
   text: string;
+  /** The renderer's document revision. Main never replaces a snapshot with an older one. */
+  revision: number;
 }
 
 export interface DocState {
@@ -201,8 +203,9 @@ export interface FramewrightApi {
     onOpenRequest(listener: (file: FileRef) => void): Unsubscribe;
   };
   autosave: {
-    write(payload: AutosavePayload): Promise<void>;
-    clear(docId: string): Promise<void>;
+    /** Resolves once the snapshot is on disk (or was older than one already written). */
+    write(payload: AutosavePayload): Promise<IpcResult<{ stale: boolean }>>;
+    clear(docId: string): Promise<IpcResult<null>>;
     list(): Promise<RecoveryEntry[]>;
     read(docId: string): Promise<IpcResult<RecoveredFile>>;
   };

@@ -355,7 +355,13 @@ export function PropertiesPanel() {
             <span className="field-readonly">{only.pitch} in 12</span>
           </dd>
         </dl>
-        <p className="panel-hint">One slope of the roof. It follows the walls while the room stays a rectangle.</p>
+        {only.stale ? (
+          <p className="panel-hint" role="alert" data-testid="roof-stale">
+            The walls changed and this roof no longer fits them. Close the outline again, or build the roof again from the Build menu.
+          </p>
+        ) : (
+          <p className="panel-hint">One slope of the roof. It follows the walls, levels and wall materials it was built on.</p>
+        )}
         <div className="panel-actions">
           <DeleteButton ids={[only.id]} />
         </div>

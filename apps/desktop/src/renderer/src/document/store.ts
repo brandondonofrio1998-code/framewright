@@ -32,6 +32,8 @@ export interface DocumentState {
   doc: PlanDocument;
   /** Increments on every change, including undo/redo and document replacement. */
   revision: number;
+  /** Increments each time the document is replaced (new, open, recover). A save finishing after that belongs to the old document. */
+  generation: number;
   dirty: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
@@ -39,7 +41,7 @@ export interface DocumentState {
   activeLevelId: Id;
 }
 
-function snapshot(): Omit<DocumentState, 'file' | 'activeLevelId' | 'revision'> {
+function snapshot(): Omit<DocumentState, 'file' | 'activeLevelId' | 'revision' | 'generation'> {
   return {
     doc: history.doc,
     dirty: history.dirty,
@@ -51,6 +53,7 @@ function snapshot(): Omit<DocumentState, 'file' | 'activeLevelId' | 'revision'> 
 export const useDocument = create<DocumentState>(() => ({
   ...snapshot(),
   revision: 0,
+  generation: 0,
   file: null,
   activeLevelId: history.doc.levelOrder[0] ?? '',
 }));
@@ -75,13 +78,19 @@ export function setActiveLevel(id: Id): void {
 }
 
 export function replaceDocument(doc: PlanDocument, file: FileRef | null, options: { dirty?: boolean } = {}): void {
-  useDocument.setState({ file, activeLevelId: doc.levelOrder[0] ?? '' });
+  useDocument.setState((state) => ({ file, activeLevelId: doc.levelOrder[0] ?? '', generation: state.generation + 1 }));
   history.reset(doc, options);
 }
 
-export function markSaved(written: PlanDocument, file: FileRef): void {
+/**
+ * Records a finished save. Ignored when the document was replaced since the save began, so a late
+ * result can never attach a file or a saved state to a different plan. Returns whether it applied.
+ */
+export function markSaved(written: PlanDocument, file: FileRef, generation: number): boolean {
+  if (useDocument.getState().generation !== generation) return false;
   history.markSaved(written);
   useDocument.setState({ file, dirty: history.dirty });
+  return true;
 }
 
 export function documentTitle(state: Pick<DocumentState, 'file' | 'doc'>): string {

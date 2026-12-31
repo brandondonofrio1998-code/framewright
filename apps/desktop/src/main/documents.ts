@@ -1,4 +1,3 @@
-import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import {
@@ -13,9 +12,9 @@ import {
   type OpenedFile,
   type RecoveredFile,
 } from '../shared/ipc';
-import { AutosaveStore, isValidDocId } from './autosave-store';
-import { FileHandles } from './file-handles';
-import { exists, MAX_PLAN_BYTES, PLAN_EXTENSION, withPlanExtension, writeFileAtomic } from './fs-utils';
+import { AutosaveStore, isValidDocId, RecoveryWriter } from './autosave-store';
+import { canonicalPath, FileHandles } from './file-handles';
+import { exists, FileTooLargeError, isTextWithin, MAX_PLAN_BYTES, PLAN_EXTENSION, readTextBounded, withPlanExtension, writeFileAtomic } from './fs-utils';
 import { RecentFiles } from './recent-files';
 
 const OPEN_FILTERS = [
@@ -53,6 +52,7 @@ export class DocumentServices {
   readonly handles = new FileHandles();
   readonly recent: RecentFiles;
   readonly autosaves: AutosaveStore;
+  private readonly recovery: RecoveryWriter;
   private readonly windows = new Map<BrowserWindow, WindowState>();
   private quitting = false;
 
@@ -60,6 +60,7 @@ export class DocumentServices {
     const userData = app.getPath('userData');
     this.recent = new RecentFiles(join(userData, 'recent.json'));
     this.autosaves = new AutosaveStore(join(userData, 'autosave'));
+    this.recovery = new RecoveryWriter(this.autosaves);
     app.on('before-quit', () => {
       this.quitting = true;
     });
@@ -70,7 +71,8 @@ export class DocumentServices {
   }
 
   async recentRefs(): Promise<FileRef[]> {
-    return (await this.recent.list()).map((p) => this.handles.register(p));
+    const paths = await this.recent.list();
+    return Promise.all(paths.map(async (p) => this.handles.register(await canonicalPath(p))));
   }
 
   async clearRecent(): Promise<void> {
@@ -80,8 +82,8 @@ export class DocumentServices {
   }
 
   /** Queue a file from the OS (double-click, argv) for a window; delivered once its renderer is ready. */
-  requestOpen(win: BrowserWindow, path: string): void {
-    const ref = this.handles.register(path);
+  async requestOpen(win: BrowserWindow, path: string): Promise<void> {
+    const ref = this.handles.register(await canonicalPath(path));
     const state = this.windows.get(win);
     if (state?.ready) win.webContents.send(IpcChannel.openRequest, ref);
     else state?.pendingOpen.push(ref);
@@ -102,7 +104,7 @@ export class DocumentServices {
       void this.promptSave(win, state.doc.title).then(async (choice) => {
         if (choice === 'save') this.send(win, { type: 'file.saveAndClose' });
         else if (choice === 'discard') {
-          if (state.doc) await this.autosaves.clear(state.doc.docId);
+          if (state.doc) await this.recovery.clear(state.doc.docId).catch((error: unknown) => console.error('Could not clear recovery:', error));
           this.forceClose(win);
         } else this.quitting = false;
       });
@@ -110,7 +112,7 @@ export class DocumentServices {
     win.on('closed', () => {
       const doc = state.doc;
       this.windows.delete(win);
-      if (doc && !doc.dirty) void this.autosaves.clear(doc.docId);
+      if (doc && !doc.dirty) void this.recovery.clear(doc.docId).catch((error: unknown) => console.error('Could not clear recovery:', error));
       this.opts.onMenuStateChanged();
     });
   }
@@ -155,23 +157,23 @@ export class DocumentServices {
 
   private async readPlan(path: string): Promise<IpcResult<OpenedFile>> {
     try {
-      const info = await stat(path);
-      if (!info.isFile()) return { ok: false, error: 'That is not a file.' };
-      if (info.size > MAX_PLAN_BYTES) return { ok: false, error: 'The file is too large to be a Framewright plan.' };
-      const text = await readFile(path, 'utf8');
-      const ref = this.handles.register(path);
+      const canonical = await canonicalPath(path);
+      const text = await readTextBounded(canonical);
+      const ref = this.handles.register(canonical);
       await this.remember(ref.path);
       return { ok: true, value: { ...ref, text } };
     } catch (error) {
+      if (error instanceof FileTooLargeError) return { ok: false, error: 'The file is too large to be a Framewright plan.' };
       return { ok: false, error: `Could not read the file: ${errorMessage(error)}` };
     }
   }
 
   private async writePlan(path: string, text: unknown): Promise<IpcResult<FileRef>> {
-    if (typeof text !== 'string' || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'Invalid plan data.' };
+    if (typeof text !== 'string') return { ok: false, error: 'Invalid plan data.' };
+    if (!isTextWithin(text)) return { ok: false, error: 'The plan is too large to save.' };
     try {
       await writeFileAtomic(path, text, { backup: true });
-      const ref = this.handles.register(path);
+      const ref = this.handles.register(await canonicalPath(path));
       await this.remember(ref.path);
       return { ok: true, value: ref };
     } catch (error) {
@@ -206,6 +208,8 @@ export class DocumentServices {
     });
     on(IpcChannel.docState, (win, doc: DocState) => {
       if (isValidDocId(doc?.docId) && typeof doc.title === 'string' && typeof doc.dirty === 'boolean') this.applyDocState(win, doc);
+      // Every document the renderer can open has a safe id; anything else is a bug worth seeing, not a silent no-op.
+      else console.error('Ignored document state with an invalid document id.');
     });
     on(IpcChannel.closeWindow, (win) => this.forceClose(win));
 
@@ -240,7 +244,7 @@ export class DocumentServices {
       return result.canceled || !result.filePath ? null : this.writePlan(withPlanExtension(result.filePath), text);
     });
     handle(IpcChannel.fileExportCsv, async (win, suggestedName: unknown, text: unknown) => {
-      if (typeof text !== 'string' || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'The materials list is too large.' } satisfies IpcResult<never>;
+      if (!isTextWithin(text)) return { ok: false, error: 'The materials list is too large.' } satisfies IpcResult<never>;
       const result = await dialog.showSaveDialog(win, {
         defaultPath: join(app.getPath('documents'), `${sanitizeFileName(String(suggestedName))}.csv`),
         filters: CSV_FILTERS,
@@ -273,7 +277,7 @@ export class DocumentServices {
       }
     });
     handle(IpcChannel.fileExportDxf, async (win, suggestedName: unknown, text: unknown) => {
-      if (typeof text !== 'string' || text.length === 0 || text.length > MAX_PLAN_BYTES) return { ok: false, error: 'The drawing could not be prepared.' } satisfies IpcResult<never>;
+      if (!isTextWithin(text) || text.length === 0) return { ok: false, error: 'The drawing could not be prepared.' } satisfies IpcResult<never>;
       const result = await dialog.showSaveDialog(win, {
         defaultPath: join(app.getPath('documents'), `${sanitizeFileName(String(suggestedName))}.dxf`),
         filters: DXF_FILTERS,
@@ -310,35 +314,47 @@ export class DocumentServices {
       const path = result.filePaths[0];
       if (result.canceled || !path) return null;
       try {
-        const info = await stat(path);
-        if (info.size > MAX_PLAN_BYTES) return { ok: false, error: 'The DXF is too large.' } satisfies IpcResult<never>;
-        const text = await readFile(path, 'utf8');
+        const text = await readTextBounded(path);
         const stem = basename(path, extname(path));
         return { ok: true, value: { name: stem, text } } satisfies IpcResult<{ name: string; text: string }>;
       } catch (error) {
+        if (error instanceof FileTooLargeError) return { ok: false, error: 'The DXF is too large.' } satisfies IpcResult<never>;
         return { ok: false, error: `Could not read the file: ${errorMessage(error)}` } satisfies IpcResult<never>;
       }
     });
     handle(IpcChannel.recentList, () => this.recentRefs());
 
-    handle(IpcChannel.autosaveWrite, async (_win, payload: AutosavePayload) => {
-      if (!isValidDocId(payload?.docId) || typeof payload.text !== 'string' || payload.text.length > MAX_PLAN_BYTES) return;
-      await this.autosaves.write({
-        docId: payload.docId,
-        title: String(payload.title ?? 'Untitled').slice(0, 200),
-        originalPath: this.handles.resolve(payload.handle),
-        text: payload.text,
-      });
+    handle(IpcChannel.autosaveWrite, async (win, payload: AutosavePayload): Promise<IpcResult<{ stale: boolean }>> => {
+      if (!isValidDocId(payload?.docId)) return { ok: false, error: 'The plan has no valid document id.' };
+      if (!isTextWithin(payload.text)) return { ok: false, error: 'The plan is too large to keep a recovery copy.' };
+      if (typeof payload.revision !== 'number' || !Number.isFinite(payload.revision)) return { ok: false, error: 'Invalid autosave revision.' };
+      try {
+        const value = await this.recovery.write(String(win.webContents.id), payload.revision, {
+          docId: payload.docId,
+          title: String(payload.title ?? 'Untitled').slice(0, 200),
+          originalPath: this.handles.resolve(payload.handle),
+          text: payload.text,
+        });
+        return { ok: true, value };
+      } catch (error) {
+        return { ok: false, error: `Could not write the recovery copy: ${errorMessage(error)}` };
+      }
     });
-    handle(IpcChannel.autosaveClear, async (_win, docId: unknown) => {
-      if (isValidDocId(docId)) await this.autosaves.clear(docId);
+    handle(IpcChannel.autosaveClear, async (_win, docId: unknown): Promise<IpcResult<null>> => {
+      if (!isValidDocId(docId)) return { ok: false, error: 'Invalid document id.' };
+      try {
+        await this.recovery.clear(docId);
+        return { ok: true, value: null };
+      } catch (error) {
+        return { ok: false, error: `Could not clear the recovery copy: ${errorMessage(error)}` };
+      }
     });
     handle(IpcChannel.autosaveList, () => this.autosaves.list());
     handle(IpcChannel.autosaveRead, async (_win, docId: unknown): Promise<IpcResult<RecoveredFile>> => {
       if (!isValidDocId(docId)) return { ok: false, error: 'Invalid recovery entry.' };
       const stored = await this.autosaves.read(docId);
       if (!stored) return { ok: false, error: 'The recovery file could not be read.' };
-      const file = stored.originalPath && (await exists(stored.originalPath)) ? this.handles.register(stored.originalPath) : null;
+      const file = stored.originalPath && (await exists(stored.originalPath)) ? this.handles.register(await canonicalPath(stored.originalPath)) : null;
       return { ok: true, value: { ...stored, file } };
     });
   }

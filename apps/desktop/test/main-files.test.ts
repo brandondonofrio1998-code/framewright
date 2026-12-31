@@ -1,15 +1,16 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AutosaveStore, isValidDocId } from '../src/main/autosave-store';
-import { FileHandles } from '../src/main/file-handles';
-import { displayNameFor, isOpenablePlanPath, planPathFromArgv, withPlanExtension, writeFileAtomic } from '../src/main/fs-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AutosaveStore, isValidDocId, RecoveryWriter } from '../src/main/autosave-store';
+import { canonicalPath, FileHandles } from '../src/main/file-handles';
+import { displayNameFor, FileTooLargeError, isOpenablePlanPath, isTextWithin, planPathFromArgv, readTextBounded, utf8Bytes, withPlanExtension, writeFileAtomic } from '../src/main/fs-utils';
 import { MAX_RECENT, RecentFiles } from '../src/main/recent-files';
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'fw-main-'));
+  // Canonical, as the app stores paths: macOS links /var to /private/var, and Windows may give a short 8.3 name.
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'fw-main-')));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -100,5 +101,146 @@ describe('AutosaveStore', () => {
     await store.write({ docId: 'ok', title: 'ok', originalPath: null, text: '{}' });
     writeFileSync(join(dir, 'autosave', 'broken.json'), 'not json');
     expect((await store.list()).map((e) => e.docId)).toEqual(['ok']);
+  });
+});
+
+describe('FW-17: size limits count UTF-8 bytes on both write and read', () => {
+  it('measures multi-byte text by its encoded size', () => {
+    const text = '東'.repeat(100); // 100 UTF-16 units, 300 UTF-8 bytes
+    expect(text.length).toBe(100);
+    expect(utf8Bytes(text)).toBe(300);
+    expect(isTextWithin(text, 200)).toBe(false);
+    expect(isTextWithin(text, 300)).toBe(true);
+    expect(isTextWithin(42, 300)).toBe(false);
+  });
+
+  it('agrees with the writer: what fits on write can be read back, what does not is refused on read', async () => {
+    const file = join(dir, 'plan.fwplan');
+    const fits = 'é'.repeat(50); // 100 bytes
+    expect(isTextWithin(fits, 100)).toBe(true);
+    await writeFileAtomic(file, fits);
+    await expect(readTextBounded(file, 100)).resolves.toBe(fits);
+    await writeFileAtomic(file, fits + 'é');
+    await expect(readTextBounded(file, 100)).rejects.toBeInstanceOf(FileTooLargeError);
+  });
+
+  it('refuses an oversized recovery file instead of parsing it', async () => {
+    const store = new AutosaveStore(dir, 50);
+    await store.write({ docId: 'doc-1', title: 'T', originalPath: null, text: 'x'.repeat(200) });
+    await expect(store.read('doc-1')).resolves.toBeNull();
+    const roomy = new AutosaveStore(dir, 10_000);
+    await expect(roomy.read('doc-1')).resolves.toMatchObject({ docId: 'doc-1' });
+  });
+});
+
+describe('FW-06: file handles never merge different files by letter case', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(['darwin', 'win32', 'linux'] as const)('keeps Plan.fwplan and plan.fwplan apart on %s', (platform) => {
+    vi.stubGlobal('process', { ...process, platform });
+    const handles = new FileHandles();
+    const upper = handles.register(join(dir, 'Plan.fwplan'));
+    const lower = handles.register(join(dir, 'plan.fwplan'));
+    expect(lower.handle).not.toBe(upper.handle);
+    expect(handles.resolve(upper.handle)).toBe(join(dir, 'Plan.fwplan'));
+    expect(handles.resolve(lower.handle)).toBe(join(dir, 'plan.fwplan'));
+    expect(lower.path).toBe(handles.resolve(lower.handle));
+  });
+
+  it('gives the same file reached through a symlink one handle', async () => {
+    const real = join(dir, 'real.fwplan');
+    writeFileSync(real, '{}');
+    symlinkSync(real, join(dir, 'link.fwplan'));
+    const handles = new FileHandles();
+    const a = handles.register(await canonicalPath(real));
+    const b = handles.register(await canonicalPath(join(dir, 'link.fwplan')));
+    expect(b.handle).toBe(a.handle);
+  });
+
+  it('keeps a not-yet-existing save target as given', async () => {
+    expect(await canonicalPath(join(dir, 'New.fwplan'))).toBe(join(dir, 'New.fwplan'));
+  });
+
+  it('keeps recent files that differ only in case', async () => {
+    const recent = new RecentFiles(join(dir, 'recent.json'));
+    for (const name of ['Plan.fwplan', 'plan.fwplan']) {
+      writeFileSync(join(dir, name), '{}');
+      await recent.add(join(dir, name));
+    }
+    expect(await recent.list()).toHaveLength(readdirSync(dir).filter((n) => n.endsWith('.fwplan')).length);
+  });
+});
+
+/** A store whose writes finish only when the test says so. */
+function deferredStore() {
+  const written: string[] = [];
+  const cleared: string[] = [];
+  const pending: (() => void)[] = [];
+  const store = {
+    write: (entry: { text: string }) =>
+      new Promise<void>((resolve) => {
+        pending.push(() => {
+          written.push(entry.text);
+          resolve();
+        });
+      }),
+    clear: async (docId: string) => {
+      cleared.push(docId);
+      written.push(`<cleared ${docId}>`);
+    },
+  } as unknown as AutosaveStore;
+  return { store, written, cleared, pending };
+}
+
+const entry = (text: string) => ({ docId: 'doc-1', title: 'T', originalPath: null, text });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+describe('FW-05: recovery writes and clears are ordered per document', () => {
+  it('never replaces a newer snapshot with an older one', async () => {
+    const { store, written, pending } = deferredStore();
+    const writer = new RecoveryWriter(store);
+    const newer = writer.write('w1', 6, entry('r6'));
+    const older = writer.write('w1', 5, entry('r5'));
+    await flush();
+    pending.shift()?.();
+    await expect(newer).resolves.toEqual({ stale: false });
+    await expect(older).resolves.toEqual({ stale: true });
+    expect(written).toEqual(['r6']);
+  });
+
+  it('runs a clear after the write queued before it, so the write cannot bring the entry back', async () => {
+    const { store, written, pending } = deferredStore();
+    const writer = new RecoveryWriter(store);
+    const write = writer.write('w1', 1, entry('r1'));
+    const clear = writer.clear('doc-1');
+    await flush();
+    pending.shift()?.();
+    await write;
+    await clear;
+    expect(written).toEqual(['r1', '<cleared doc-1>']);
+  });
+
+  it('accepts newer writes after a clear', async () => {
+    const { store, written, pending } = deferredStore();
+    const writer = new RecoveryWriter(store);
+    await writer.clear('doc-1');
+    const next = writer.write('w1', 9, entry('r9'));
+    await flush();
+    pending.shift()?.();
+    await expect(next).resolves.toEqual({ stale: false });
+    expect(written).toEqual(['<cleared doc-1>', 'r9']);
+  });
+
+  it('rejects an unsafe document id instead of ignoring it', async () => {
+    const writer = new RecoveryWriter(new AutosaveStore(dir));
+    await expect(writer.write('w1', 1, { ...entry('x'), docId: 'doc with spaces' })).rejects.toThrow(/Invalid document id/);
+    await expect(writer.clear('../x')).rejects.toThrow(/Invalid document id/);
+  });
+
+  it('reports a failed write and keeps the queue moving', async () => {
+    const store = { write: vi.fn().mockRejectedValueOnce(new Error('disk full')).mockResolvedValue(undefined), clear: vi.fn() } as unknown as AutosaveStore;
+    const writer = new RecoveryWriter(store);
+    await expect(writer.write('w1', 1, entry('a'))).rejects.toThrow('disk full');
+    await expect(writer.write('w1', 1, entry('a'))).resolves.toEqual({ stale: false });
   });
 });

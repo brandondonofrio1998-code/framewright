@@ -114,7 +114,7 @@ export function materialsList(doc: PlanDocument): TakeoffLine[] {
     for (const roof of roofsOnLevel(doc, levelId)) {
       const sheathing = Object.values(doc.materials).find((material) => material.category === 'sheathing')?.name ?? 'Roof sheathing';
       const sloped = Math.abs(polygonArea(roof.polygon)) * Math.hypot(1, roof.pitch / 12);
-      add('Roof', sheathing, sloped / 144, 'sq ft');
+      add(roof.stale ? 'Roof (out of date: rebuild the roof)' : 'Roof', sheathing, sloped / 144, 'sq ft');
     }
 
     let concrete = 0;
@@ -224,11 +224,29 @@ export function materialsList(doc: PlanDocument): TakeoffLine[] {
   });
 }
 
-/** CSV with a header row. Names that contain a comma or quote are quoted. */
+/** Characters that make a spreadsheet read a cell as a formula (OWASP CSV injection). */
+const FORMULA_START = /^[=+\-@\t\r]/;
+
+/**
+ * One text cell. Text a spreadsheet would run as a formula gets a leading apostrophe, so it opens as
+ * the literal text. A cell with a comma, quote, carriage return or line break is quoted (RFC 4180).
+ */
+export function csvText(value: string): string {
+  const safe = FORMULA_START.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+/** One number cell, left as a number so spreadsheets can total it. */
+export function csvNumber(value: number): string {
+  if (!Number.isFinite(value)) throw new Error('A CSV quantity must be a finite number.');
+  return String(value);
+}
+
+/** CSV with a header row. Text is escaped and neutralized; quantities stay numeric. */
 export function materialsCsv(list: readonly TakeoffLine[]): string {
-  const cell = (value: string) => (/[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
-  const rows = [['Category', 'Item', 'Quantity', 'Unit'], ...list.map((line) => [line.category, line.name, String(line.quantity), line.unit])];
-  return rows.map((row) => row.map(cell).join(',')).join('\n');
+  const header = ['Category', 'Item', 'Quantity', 'Unit'].map(csvText).join(',');
+  const rows = list.map((line) => [csvText(line.category), csvText(line.name), csvNumber(line.quantity), csvText(line.unit)].join(','));
+  return [header, ...rows].join('\n');
 }
 
 /** Area of a room face after each stair footprint is removed. */

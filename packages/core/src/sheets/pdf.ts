@@ -26,9 +26,11 @@ import { buildElevation } from '../elevate/elevation';
 import { buildPlanMeshes } from '../mesh/meshes';
 import { boundsOf } from '../geometry/vec2';
 import { buildPlanDisplayList } from '../display/plan';
+import { MAX_ARC_SEGMENTS } from '../model/limits';
 import type { FillId, PenId } from '../display/display-list';
 import type { Id, PlanDocument, Vec2 } from '../model/schema';
-import { fitDrawing, layoutElevationSheet, layoutSheet, SHEET_HEIGHT, SHEET_WIDTH, type PaperRect, type SheetLayout } from './layout';
+import { fitDrawing, layoutElevationSheet, layoutScheduleSheets, layoutSheet, SCHEDULE_FIRST_ROW, SCHEDULE_ROW_PITCH, SHEET_HEIGHT, SHEET_WIDTH, type PaperRect, type SheetLayout } from './layout';
+import { scheduleRowText, type ScheduleRow } from '../schedules/openings';
 
 const PT = 72;
 
@@ -62,38 +64,81 @@ const FILLS: Record<FillId, string> = {
   'wall.air': '#ffffff',
 };
 
+type SheetFont = Awaited<ReturnType<PDFDocument['embedFont']>>;
+
+/** Code points each embedded font can draw, and the characters it had to replace. */
+const fontCoverage = new WeakMap<SheetFont, { supported: Set<number>; replaced: Set<string> }>();
+
+/** Glyph drawn in place of a character the font cannot show. */
+export const MISSING_GLYPH = '?';
+
+/**
+ * The text as the font can draw it. A character the font has no glyph for (the built-in Helvetica only
+ * covers Western European text) becomes `?` and is recorded, instead of making pdf-lib throw.
+ */
+function fitText(font: SheetFont, text: string): string {
+  const coverage = fontCoverage.get(font);
+  if (!coverage) return text;
+  let out = '';
+  for (const ch of text) {
+    if (ch === ' ' || coverage.supported.has(ch.codePointAt(0)!)) out += ch;
+    else {
+      coverage.replaced.add(ch);
+      out += MISSING_GLYPH;
+    }
+  }
+  return out;
+}
+
+/** The font engine pdf-lib needs to embed a TrueType or OpenType font, such as `@pdf-lib/fontkit`. */
+export type SheetFontkit = Parameters<PDFDocument['registerFontkit']>[0];
+
+export interface SheetPdfOptions {
+  /**
+   * A TrueType or OpenType font to draw text with, embedded as a subset, and the font engine to read it.
+   * The engine is passed in so the core does not bundle it. Without a font, the sheet uses Helvetica.
+   */
+  font?: { bytes: Uint8Array; fontkit: SheetFontkit };
+}
+
+export interface SheetPdfResult {
+  bytes: Uint8Array;
+  /** Characters the font could not draw, each replaced by `?`. */
+  replaced: string[];
+}
+
 /** One-page PDF of the ARCH D sheet for a level. Coordinates are PDF points, origin at the bottom left. */
-export async function sheetPdf(doc: PlanDocument, levelId: Id): Promise<Uint8Array> {
+export async function sheetPdf(doc: PlanDocument, levelId: Id, options: SheetPdfOptions = {}): Promise<Uint8Array> {
+  return (await sheetPdfWithReport(doc, levelId, options)).bytes;
+}
+
+/** The sheet, and which characters had to be replaced because the font has no glyph for them. */
+export async function sheetPdfWithReport(doc: PlanDocument, levelId: Id, options: SheetPdfOptions = {}): Promise<SheetPdfResult> {
   const layout = layoutSheet(doc, levelId);
   const items = buildPlanDisplayList(doc, levelId);
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([SHEET_WIDTH * PT, SHEET_HEIGHT * PT]);
-  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  let font: SheetFont;
+  if (options.font) {
+    pdf.registerFontkit(options.font.fontkit);
+    font = await pdf.embedFont(options.font.bytes, { subset: true });
+  } else font = await pdf.embedFont(StandardFonts.Helvetica);
+  const coverage = { supported: new Set(font.getCharacterSet()), replaced: new Set<string>() };
+  fontCoverage.set(font, coverage);
   const ink = rgb(0.12, 0.14, 0.16);
   page.drawRectangle({ x: 0, y: 0, width: layout.width * PT, height: layout.height * PT, color: rgb(1, 1, 1), borderColor: ink, borderWidth: 1 });
   strokeRect(page, layout.border, 1.25, ink);
   const titleTop = (layout.title.y + layout.title.h) * PT;
   page.drawLine({ start: { x: layout.title.x * PT, y: titleTop }, end: { x: (layout.title.x + layout.title.w) * PT, y: titleTop }, thickness: 0.8, color: ink });
   const baseline = (layout.title.y + layout.title.h / 2 - 0.06) * PT;
-  page.drawText(layout.titleText, { x: layout.title.x * PT + 10, y: baseline, size: 12, font, color: ink });
-  const levelWidth = font.widthOfTextAtSize(layout.levelName, 12);
-  page.drawText(layout.levelName, { x: (layout.title.x + layout.title.w / 2) * PT - levelWidth / 2, y: baseline, size: 12, font, color: ink });
+  page.drawText(fitText(font, layout.titleText), { x: layout.title.x * PT + 10, y: baseline, size: 12, font, color: ink });
+  const levelWidth = font.widthOfTextAtSize(fitText(font, layout.levelName), 12);
+  page.drawText(fitText(font, layout.levelName), { x: (layout.title.x + layout.title.w / 2) * PT - levelWidth / 2, y: baseline, size: 12, font, color: ink });
   const right = `${layout.scaleLabel}    Sheet ${layout.sheetNumber}    ${layout.date}`;
-  page.drawText(right, { x: (layout.title.x + layout.title.w) * PT - 10 - font.widthOfTextAtSize(right, 12), y: baseline, size: 12, font, color: ink });
+  page.drawText(fitText(font, right), { x: (layout.title.x + layout.title.w) * PT - 10 - font.widthOfTextAtSize(fitText(font, right), 12), y: baseline, size: 12, font, color: ink });
   if (layout.schedule) {
     const box = layout.schedule;
-    page.drawLine({
-      start: { x: box.x * PT, y: box.y * PT },
-      end: { x: box.x * PT, y: (box.y + box.h) * PT },
-      thickness: 0.8,
-      color: ink,
-    });
-    page.drawText('Openings', { x: box.x * PT + 8, y: (box.y + box.h - 0.32) * PT, size: 9, font, color: ink });
-    layout.scheduleRows.forEach((row, index) => {
-      const y = (box.y + box.h - 0.62 - index * 0.32) * PT;
-      if (y < box.y * PT + 4) return;
-      page.drawText(`${row.mark}  ${row.size}  ${row.style}  ${row.count}`, { x: box.x * PT + 8, y, size: 8, font, color: ink });
-    });
+    drawScheduleColumn(page, box, 'Openings', layout.scheduleRows, layout.scheduleNote, font, ink);
   }
 
   drawModel(page, layout, items, font, ink);
@@ -104,7 +149,7 @@ export async function sheetPdf(doc: PlanDocument, levelId: Id): Promise<Uint8Arr
     const fitted = fitDrawing(boundsOf(points), layout.elevation);
     const view: SheetLayout = { ...layout, viewport: layout.elevation, modelPerPaper: fitted.modelPerPaper, center: fitted.center, scaleLabel: fitted.scaleLabel };
     drawModel(page, view, lines, font, ink);
-    page.drawText(`Front    ${fitted.scaleLabel}`, { x: layout.elevation.x * PT + 8, y: (layout.elevation.y + layout.elevation.h - 0.32) * PT, size: 9, font, color: ink });
+    page.drawText(fitText(font, `Front    ${fitted.scaleLabel}`), { x: layout.elevation.x * PT + 8, y: (layout.elevation.y + layout.elevation.h - 0.32) * PT, size: 9, font, color: ink });
   }
   if (layout.section) {
     const cut = buildSection(parts, 'front', 0.5, (part) => pocheFill(part.role, part.materialId ? (doc.materials[part.materialId]?.category ?? null) : null));
@@ -118,7 +163,7 @@ export async function sheetPdf(doc: PlanDocument, levelId: Id): Promise<Uint8Arr
       thickness: 0.6,
       color: ink,
     });
-    page.drawText(`Section    ${fitted.scaleLabel}`, { x: layout.section.x * PT + 8, y: (layout.section.y + layout.section.h - 0.32) * PT, size: 9, font, color: ink });
+    page.drawText(fitText(font, `Section    ${fitted.scaleLabel}`), { x: layout.section.x * PT + 8, y: (layout.section.y + layout.section.h - 0.32) * PT, size: 9, font, color: ink });
   }
   const second = layoutElevationSheet(doc, levelId);
   if (second) {
@@ -128,11 +173,11 @@ export async function sheetPdf(doc: PlanDocument, levelId: Id): Promise<Uint8Arr
     const top = (second.title.y + second.title.h) * PT;
     page2.drawLine({ start: { x: second.title.x * PT, y: top }, end: { x: (second.title.x + second.title.w) * PT, y: top }, thickness: 0.8, color: ink });
     const base = (second.title.y + second.title.h / 2 - 0.06) * PT;
-    page2.drawText(second.titleText, { x: second.title.x * PT + 10, y: base, size: 12, font, color: ink });
-    const nameWidth = font.widthOfTextAtSize(second.levelName, 12);
-    page2.drawText(second.levelName, { x: (second.title.x + second.title.w / 2) * PT - nameWidth / 2, y: base, size: 12, font, color: ink });
+    page2.drawText(fitText(font, second.titleText), { x: second.title.x * PT + 10, y: base, size: 12, font, color: ink });
+    const nameWidth = font.widthOfTextAtSize(fitText(font, second.levelName), 12);
+    page2.drawText(fitText(font, second.levelName), { x: (second.title.x + second.title.w / 2) * PT - nameWidth / 2, y: base, size: 12, font, color: ink });
     const caption = `Sheet ${second.sheetNumber}    ${second.date}`;
-    page2.drawText(caption, { x: (second.title.x + second.title.w) * PT - 10 - font.widthOfTextAtSize(caption, 12), y: base, size: 12, font, color: ink });
+    page2.drawText(fitText(font, caption), { x: (second.title.x + second.title.w) * PT - 10 - font.widthOfTextAtSize(fitText(font, caption), 12), y: base, size: 12, font, color: ink });
     for (const panel of second.panels) {
       const drawing =
         panel.kind === 'elevation'
@@ -142,10 +187,35 @@ export async function sheetPdf(doc: PlanDocument, levelId: Id): Promise<Uint8Arr
       const fitted = fitDrawing(boundsOf(points), panel.frame);
       const view: SheetLayout = { ...second, viewport: panel.frame, modelPerPaper: fitted.modelPerPaper, center: fitted.center, scaleLabel: fitted.scaleLabel };
       drawModel(page2, view, drawing, font, ink);
-      page2.drawText(`${panel.label}    ${fitted.scaleLabel}`, { x: panel.frame.x * PT + 8, y: (panel.frame.y + panel.frame.h - 0.32) * PT, size: 9, font, color: ink });
+      page2.drawText(fitText(font, `${panel.label}    ${fitted.scaleLabel}`), { x: panel.frame.x * PT + 8, y: (panel.frame.y + panel.frame.h - 0.32) * PT, size: 9, font, color: ink });
     }
   }
-  return pdf.save();
+  for (const sheet of layoutScheduleSheets(doc, levelId)) {
+    const more = pdf.addPage([SHEET_WIDTH * PT, SHEET_HEIGHT * PT]);
+    more.drawRectangle({ x: 0, y: 0, width: SHEET_WIDTH * PT, height: SHEET_HEIGHT * PT, color: rgb(1, 1, 1), borderColor: ink, borderWidth: 1 });
+    strokeRect(more, sheet.border, 1.25, ink);
+    const top = (sheet.title.y + sheet.title.h) * PT;
+    more.drawLine({ start: { x: sheet.title.x * PT, y: top }, end: { x: (sheet.title.x + sheet.title.w) * PT, y: top }, thickness: 0.8, color: ink });
+    const base = (sheet.title.y + sheet.title.h / 2 - 0.06) * PT;
+    more.drawText(fitText(font, sheet.titleText), { x: sheet.title.x * PT + 10, y: base, size: 12, font, color: ink });
+    const nameWidth = font.widthOfTextAtSize(fitText(font, sheet.levelName), 12);
+    more.drawText(fitText(font, sheet.levelName), { x: (sheet.title.x + sheet.title.w / 2) * PT - nameWidth / 2, y: base, size: 12, font, color: ink });
+    const caption = `Sheet ${sheet.sheetNumber}    ${sheet.date}`;
+    more.drawText(fitText(font, caption), { x: (sheet.title.x + sheet.title.w) * PT - 10 - font.widthOfTextAtSize(fitText(font, caption), 12), y: base, size: 12, font, color: ink });
+    sheet.columns.forEach((column, i) => drawScheduleColumn(more, column.box, i === 0 ? 'Openings (continued)' : '', column.rows, null, font, ink));
+  }
+  return { bytes: await pdf.save(), replaced: [...coverage.replaced] };
+}
+
+/** A schedule heading and its rows, top down, with a divider on the left. Every row passed is drawn. */
+function drawScheduleColumn(page: PDFPage, box: PaperRect, heading: string, rows: readonly ScheduleRow[], note: string | null, font: SheetFont, ink: ReturnType<typeof rgb>): void {
+  page.drawLine({ start: { x: box.x * PT, y: box.y * PT }, end: { x: box.x * PT, y: (box.y + box.h) * PT }, thickness: 0.8, color: ink });
+  if (heading) page.drawText(fitText(font, heading), { x: box.x * PT + 8, y: (box.y + box.h - 0.32) * PT, size: 9, font, color: ink });
+  const lines = note ? [...rows.map(scheduleRowText), note] : rows.map(scheduleRowText);
+  lines.forEach((text, index) => {
+    const y = (box.y + box.h - SCHEDULE_FIRST_ROW - index * SCHEDULE_ROW_PITCH) * PT;
+    page.drawText(fitText(font, text), { x: box.x * PT + 8, y, size: 8, font, color: ink });
+  });
 }
 
 function drawModel(page: PDFPage, layout: SheetLayout, items: ReturnType<typeof buildPlanDisplayList>, font: Awaited<ReturnType<PDFDocument['embedFont']>>, ink: ReturnType<typeof rgb>): void {
@@ -183,9 +253,9 @@ function drawModel(page: PDFPage, layout: SheetLayout, items: ReturnType<typeof 
         const size = (prim.size / layout.modelPerPaper) * PT;
         if (size < 4) continue;
         const at = modelPoint(layout, prim.p);
-        const width = font.widthOfTextAtSize(prim.s, size);
+        const width = font.widthOfTextAtSize(fitText(font, prim.s), size);
         const dx = prim.align === 'center' ? -width / 2 : prim.align === 'right' ? -width : 0;
-        page.drawText(prim.s, { x: at.x + dx, y: at.y, size, font, color: ink, rotate: radians(prim.rot) });
+        page.drawText(fitText(font, prim.s), { x: at.x + dx, y: at.y, size, font, color: ink, rotate: radians(prim.rot) });
       }
     }
   }
@@ -218,8 +288,10 @@ function trace(page: PDFPage, pts: Vec2[], closed: boolean): void {
 
 /** A circular arc as cubic segments of at most 90 degrees. */
 function arcCurve(layout: SheetLayout, center: Vec2, radius: number, start: number, sweep: number) {
-  if (!(radius > 0) || sweep === 0) return [];
-  const steps = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2)));
+  if (!(radius > 0) || !Number.isFinite(start) || !Number.isFinite(sweep) || sweep === 0) return [];
+  // A sweep past a full turn only redraws the circle; clamp it so a hostile value cannot multiply the work.
+  sweep = Math.max(-Math.PI * 2, Math.min(Math.PI * 2, sweep));
+  const steps = Math.min(MAX_ARC_SEGMENTS, Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2))));
   const delta = sweep / steps;
   const at = (angle: number) => modelPoint(layout, { x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) });
   let angle = start;
